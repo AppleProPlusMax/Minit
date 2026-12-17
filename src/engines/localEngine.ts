@@ -1,0 +1,245 @@
+import { detectImageFormat } from '../utils/format'
+import type { WorkerRequest, WorkerResponse } from '../workers/image.worker'
+import type {
+  CompressionEngine,
+  CompressionOptions,
+  CompressionResult,
+  ProgressCallback,
+} from './types'
+
+interface QueuedJob {
+  taskId: string
+  file: File
+  options: CompressionOptions
+  onProgress: ProgressCallback
+  signal?: AbortSignal
+  resolve: (result: CompressionResult) => void
+  reject: (err: Error) => void
+  abortHandler?: () => void
+}
+
+interface WorkerSlot {
+  worker: Worker
+  busy: boolean
+  activeJob: QueuedJob | null
+}
+
+export class LocalWorkerEngine implements CompressionEngine {
+  readonly mode = 'local' as const
+  private readonly maxConcurrency: number
+  private readonly slots: WorkerSlot[] = []
+  private readonly queue: QueuedJob[] = []
+
+  constructor(maxConcurrency?: number) {
+    const cores = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 4 : 4
+    this.maxConcurrency = maxConcurrency ?? Math.min(4, Math.max(2, cores - 1))
+  }
+
+  canHandle(file: File): boolean {
+    return detectImageFormat(file) !== null
+  }
+
+  compress(
+    taskId: string,
+    file: File,
+    options: CompressionOptions,
+    onProgress: ProgressCallback,
+    signal?: AbortSignal
+  ): Promise<CompressionResult> {
+    if (signal?.aborted) {
+      return Promise.reject(new DOMException('任务已取消', 'AbortError'))
+    }
+
+    return new Promise<CompressionResult>((resolve, reject) => {
+      const job: QueuedJob = {
+        taskId,
+        file,
+        options,
+        onProgress,
+        signal,
+        resolve,
+        reject,
+      }
+
+      if (signal) {
+        const abortHandler = () => {
+          this.cancelJob(job)
+        }
+        job.abortHandler = abortHandler
+        signal.addEventListener('abort', abortHandler, { once: true })
+      }
+
+      this.queue.push(job)
+      this.dispatch()
+    })
+  }
+
+  private createSlot(): WorkerSlot {
+    const worker = new Worker(
+      new URL('../workers/image.worker.ts', import.meta.url),
+      { type: 'module' }
+    )
+
+    const slot: WorkerSlot = {
+      worker,
+      busy: false,
+      activeJob: null,
+    }
+
+    worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
+      const data = event.data
+      const job = slot.activeJob
+      if (!job || job.taskId !== data.taskId) return
+
+      if (data.type === 'progress') {
+        job.onProgress(data.progress, data.stage)
+        return
+      }
+
+      this.cleanupJobListener(job)
+      slot.activeJob = null
+      slot.busy = false
+
+      if (data.type === 'done') {
+        const blob = new Blob([data.buffer], { type: data.mimeType })
+        job.resolve({
+          blob,
+          outputFormat: data.outputFormat,
+          mimeType: data.mimeType,
+          outputExtension: data.outputExtension,
+          originalSize: data.originalSize,
+          compressedSize: data.compressedSize,
+          originalWidth: data.originalWidth,
+          originalHeight: data.originalHeight,
+          width: data.width,
+          height: data.height,
+          keptOriginal: data.keptOriginal,
+          durationMs: data.durationMs,
+          executionMode: 'local',
+        })
+      } else if (data.type === 'error') {
+        job.reject(new Error(data.error))
+      }
+
+      this.dispatch()
+    }
+
+    worker.onerror = (event) => {
+      const job = slot.activeJob
+      this.terminateAndRemoveSlot(slot)
+      if (job) {
+        this.cleanupJobListener(job)
+        job.reject(new Error(event.message || '本地压缩线程异常退出'))
+      }
+      this.dispatch()
+    }
+
+    this.slots.push(slot)
+    return slot
+  }
+
+  private dispatch() {
+    while (this.queue.length > 0) {
+      let idleSlot = this.slots.find((s) => !s.busy)
+      if (!idleSlot && this.slots.length < this.maxConcurrency) {
+        idleSlot = this.createSlot()
+      }
+      if (!idleSlot) return
+
+      const job = this.queue.shift()
+      if (!job) return
+
+      if (job.signal?.aborted) {
+        this.cleanupJobListener(job)
+        job.reject(new DOMException('任务已取消', 'AbortError'))
+        continue
+      }
+
+      void this.runJobOnSlot(idleSlot, job)
+    }
+  }
+
+  private async runJobOnSlot(slot: WorkerSlot, job: QueuedJob) {
+    slot.busy = true
+    slot.activeJob = job
+
+    try {
+      const sourceFormat = detectImageFormat(job.file)
+      if (!sourceFormat) {
+        throw new Error('不支持的文件格式，请上传 JPG / PNG / WebP / AVIF / SVG 图片')
+      }
+
+      job.onProgress(5, '读取本地文件...')
+      const fileBuffer = await job.file.arrayBuffer()
+
+      if (job.signal?.aborted || slot.activeJob !== job) {
+        return
+      }
+
+      const payload: WorkerRequest = {
+        taskId: job.taskId,
+        fileBuffer,
+        fileName: job.file.name,
+        mimeType: job.file.type,
+        sourceFormat,
+        options: job.options,
+      }
+
+      slot.worker.postMessage(payload, [fileBuffer])
+    } catch (err) {
+      if (slot.activeJob === job) {
+        this.cleanupJobListener(job)
+        slot.activeJob = null
+        slot.busy = false
+        job.reject(err instanceof Error ? err : new Error('读取文件失败'))
+        this.dispatch()
+      }
+    }
+  }
+
+  private cancelJob(job: QueuedJob) {
+    const queueIdx = this.queue.indexOf(job)
+    if (queueIdx >= 0) {
+      this.queue.splice(queueIdx, 1)
+      this.cleanupJobListener(job)
+      job.reject(new DOMException('任务已取消', 'AbortError'))
+      return
+    }
+
+    const activeSlot = this.slots.find((s) => s.activeJob === job)
+    if (activeSlot) {
+      this.cleanupJobListener(job)
+      this.terminateAndRemoveSlot(activeSlot)
+      job.reject(new DOMException('任务已取消', 'AbortError'))
+      this.dispatch()
+    }
+  }
+
+  private terminateAndRemoveSlot(slot: WorkerSlot) {
+    slot.worker.terminate()
+    slot.activeJob = null
+    slot.busy = false
+    const idx = this.slots.indexOf(slot)
+    if (idx >= 0) {
+      this.slots.splice(idx, 1)
+    }
+  }
+
+  private cleanupJobListener(job: QueuedJob) {
+    if (job.signal && job.abortHandler) {
+      job.signal.removeEventListener('abort', job.abortHandler)
+      job.abortHandler = undefined
+    }
+  }
+
+  dispose() {
+    for (const slot of [...this.slots]) {
+      slot.worker.terminate()
+    }
+    this.slots.length = 0
+    for (const job of this.queue.splice(0)) {
+      this.cleanupJobListener(job)
+      job.reject(new DOMException('引擎已销毁', 'AbortError'))
+    }
+  }
+}

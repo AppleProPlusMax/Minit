@@ -21,7 +21,13 @@ import { calcSavingsPercent, formatBytes } from '../utils/format'
 type ZoomMode = 'fit' | 1 | 2
 
 export function CompareModal() {
+  // 弹窗未打开时仅订阅 compareTaskId，避免批量压缩进度变化触发无效重渲染
   const compareTaskId = useTaskStore((s) => s.compareTaskId)
+  if (!compareTaskId) return null
+  return <CompareModalContent compareTaskId={compareTaskId} />
+}
+
+function CompareModalContent({ compareTaskId }: { compareTaskId: string }) {
   const tasks = useTaskStore((s) => s.tasks)
   const appendSuffix = useTaskStore((s) => s.appendFilenameSuffix)
   const closeCompare = useTaskStore((s) => s.closeCompare)

@@ -74,6 +74,18 @@ server {
     root /var/www/minit/dist;
     index index.html;
 
+    # 开启 gzip 压缩 JS / CSS / WASM，大幅加快编解码器加载
+    gzip on;
+    gzip_min_length 1024;
+    gzip_types text/plain text/css application/javascript application/wasm image/svg+xml;
+
+    # 生产级安全响应头（严格 CSP 在浏览器层保证“本地处理、零外传”）
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "no-referrer" always;
+    add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
+    add_header Content-Security-Policy "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; worker-src 'self' blob:; connect-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none';" always;
+
     location / {
         try_files $uri $uri/ /index.html;
     }

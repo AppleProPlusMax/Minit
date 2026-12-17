@@ -4,6 +4,13 @@ import {
   type ImageFormat,
 } from '../engines/types'
 import { extractJpegExifSegment, injectJpegExifSegment } from '../utils/exif'
+import {
+  MAX_IMAGE_DIMENSION,
+  MAX_IMAGE_PIXELS,
+  MAX_LOCAL_FILE_SIZE_BYTES,
+  MAX_SVG_FILE_SIZE_BYTES,
+  sniffImageFormatFromBytes,
+} from '../utils/security'
 
 export interface WorkerRequest {
   taskId: string
@@ -25,6 +32,8 @@ export type WorkerResponse =
       type: 'done'
       taskId: string
       buffer: ArrayBuffer
+      thumbnailBuffer?: ArrayBuffer
+      thumbnailMimeType?: string
       outputFormat: ImageFormat
       mimeType: string
       outputExtension: string
@@ -35,6 +44,7 @@ export type WorkerResponse =
       width: number
       height: number
       keptOriginal: boolean
+      sanitized?: boolean
       durationMs: number
     }
   | {
@@ -50,8 +60,39 @@ interface WorkerContext {
 
 const workerCtx = self as unknown as WorkerContext
 
+const DANGEROUS_SVG_ELEMENTS = new Set([
+  'script',
+  'foreignobject',
+  'iframe',
+  'object',
+  'embed',
+  'applet',
+  'base',
+  'meta',
+  'link',
+])
+
+const URL_ATTRS = new Set(['href', 'xlink:href', 'src', 'action', 'formaction'])
+
 function reportProgress(taskId: string, progress: number, stage: string) {
   workerCtx.postMessage({ type: 'progress', taskId, progress, stage })
+}
+
+function assertSafeDimensions(width: number, height: number) {
+  if (width <= 0 || height <= 0) {
+    throw new Error('图片尺寸无效，无法处理')
+  }
+  if (width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION) {
+    throw new Error(
+      `图片单边超过 ${MAX_IMAGE_DIMENSION}px 安全上限（当前 ${width}×${height}），已拦截以防浏览器内存溢出`
+    )
+  }
+  if (width * height > MAX_IMAGE_PIXELS) {
+    const mp = ((width * height) / 1_000_000).toFixed(1)
+    throw new Error(
+      `图片总像素超过 5000 万像素安全上限（当前 ${mp}MP），已拦截以防解压炸弹或内存溢出`
+    )
+  }
 }
 
 function computeTargetDimensions(
@@ -77,85 +118,198 @@ function computeTargetDimensions(
   }
 }
 
-async function decodeToImageData(
-  buffer: ArrayBuffer,
-  sourceFormat: ImageFormat,
-  mimeType: string
-): Promise<{ imageData: ImageData; width: number; height: number }> {
-  // 优先使用原生 createImageBitmap（硬件加速且自动校正 EXIF 方向）
+async function generateThumbnailFromSource(
+  source: CanvasImageSource,
+  srcWidth: number,
+  srcHeight: number
+): Promise<{ buffer: ArrayBuffer; mimeType: string } | undefined> {
+  const maxThumb = 128
+  const scale = Math.min(1, maxThumb / Math.max(srcWidth, srcHeight))
+  const tw = Math.max(1, Math.round(srcWidth * scale))
+  const th = Math.max(1, Math.round(srcHeight * scale))
+
+  const thumbCanvas = new OffscreenCanvas(tw, th)
   try {
-    const blob = new Blob([buffer], { type: mimeType || FORMAT_META[sourceFormat].mime })
-    const bitmap = await createImageBitmap(blob)
+    const ctx = thumbCanvas.getContext('2d')
+    if (!ctx) return undefined
+    ctx.imageSmoothingEnabled = true
+    ctx.imageSmoothingQuality = 'medium'
+    ctx.drawImage(source, 0, 0, tw, th)
+
+    let blob: Blob
     try {
-      const canvas = new OffscreenCanvas(bitmap.width, bitmap.height)
-      const ctx = canvas.getContext('2d')
-      if (!ctx) throw new Error('无法初始化离屏画布上下文')
-      ctx.drawImage(bitmap, 0, 0)
-      const imageData = ctx.getImageData(0, 0, bitmap.width, bitmap.height)
-      return { imageData, width: bitmap.width, height: bitmap.height }
-    } finally {
-      bitmap.close()
+      blob = await thumbCanvas.convertToBlob({ type: 'image/webp', quality: 0.72 })
+    } catch {
+      blob = await thumbCanvas.convertToBlob({ type: 'image/jpeg', quality: 0.75 })
     }
+    const buffer = await blob.arrayBuffer()
+    return { buffer, mimeType: blob.type || 'image/webp' }
   } catch {
-    // 浏览器原生不支持解码时回退到 WASM 解码器
-    if (sourceFormat === 'avif') {
-      const { decode } = await import('@jsquash/avif')
-      const imageData = await decode(buffer)
-      if (!imageData) throw new Error('AVIF 解码失败')
-      return { imageData, width: imageData.width, height: imageData.height }
-    }
-    if (sourceFormat === 'webp') {
-      const { decode } = await import('@jsquash/webp')
-      const imageData = await decode(buffer)
-      return { imageData, width: imageData.width, height: imageData.height }
-    }
-    if (sourceFormat === 'jpeg') {
-      const { decode } = await import('@jsquash/jpeg')
-      const imageData = await decode(buffer)
-      return { imageData, width: imageData.width, height: imageData.height }
-    }
-    if (sourceFormat === 'png') {
-      const { decode } = await import('@jsquash/png')
-      const imageData = await decode(buffer)
-      return { imageData, width: imageData.width, height: imageData.height }
-    }
-    throw new Error('暂不支持解码该图片格式')
+    return undefined
+  } finally {
+    thumbCanvas.width = 0
+    thumbCanvas.height = 0
   }
 }
 
-function resizeAndComposite(
-  source: ImageData,
-  targetWidth: number,
-  targetHeight: number,
-  fillWhiteBackground: boolean
-): ImageData {
-  const needsCanvas =
-    targetWidth !== source.width ||
-    targetHeight !== source.height ||
-    fillWhiteBackground
+interface PreparedBitmapResult {
+  imageData: ImageData
+  originalWidth: number
+  originalHeight: number
+  width: number
+  height: number
+  resized: boolean
+  thumbnail?: { buffer: ArrayBuffer; mimeType: string }
+}
 
-  if (!needsCanvas) {
-    return source
+/**
+ * 单画布零冗余解码与缩放流水线：
+ * 优先使用 createImageBitmap 直接在唯一目标尺寸 OffscreenCanvas 上完成硬件缩放 + 白底合成，
+ * 避免全尺寸像素的多次 getImageData/putImageData 往返拷贝，显著降低大图峰值内存。
+ */
+async function decodeAndPrepareImage(
+  buffer: ArrayBuffer,
+  sourceFormat: Exclude<ImageFormat, 'svg'>,
+  targetFormat: Exclude<ImageFormat, 'svg'>,
+  mimeType: string,
+  options: CompressionOptions
+): Promise<PreparedBitmapResult> {
+  const fillWhite = targetFormat === 'jpeg'
+
+  // 快速路径：浏览器原生硬件解码（自动校正 EXIF 方向）
+  try {
+    const blob = new Blob([buffer], {
+      type: mimeType || FORMAT_META[sourceFormat].mime,
+    })
+    const bitmap = await createImageBitmap(blob)
+    try {
+      const originalWidth = bitmap.width
+      const originalHeight = bitmap.height
+      assertSafeDimensions(originalWidth, originalHeight)
+
+      const { width, height, resized } = computeTargetDimensions(
+        originalWidth,
+        originalHeight,
+        options.maxWidth,
+        options.maxHeight
+      )
+
+      // 仅分配 1 个目标尺寸画布，一步完成缩放与 JPEG 白底合成
+      const canvas = new OffscreenCanvas(width, height)
+      try {
+        const ctx = canvas.getContext('2d')
+        if (!ctx) throw new Error('无法初始化离屏画布上下文')
+
+        if (fillWhite) {
+          ctx.fillStyle = '#ffffff'
+          ctx.fillRect(0, 0, width, height)
+        }
+        ctx.imageSmoothingEnabled = true
+        ctx.imageSmoothingQuality = 'high'
+        ctx.drawImage(bitmap, 0, 0, width, height)
+
+        const imageData = ctx.getImageData(0, 0, width, height)
+        const thumbnail = await generateThumbnailFromSource(canvas, width, height)
+
+        return {
+          imageData,
+          originalWidth,
+          originalHeight,
+          width,
+          height,
+          resized,
+          thumbnail,
+        }
+      } finally {
+        // 主动释放 OffscreenCanvas 显存/内存
+        canvas.width = 0
+        canvas.height = 0
+      }
+    } finally {
+      bitmap.close()
+    }
+  } catch (nativeErr) {
+    // 若触发了我们的安全尺寸拦截，直接抛出，不再回退解码
+    if (
+      nativeErr instanceof Error &&
+      nativeErr.message.includes('安全上限')
+    ) {
+      throw nativeErr
+    }
+
+    // 浏览器原生不支持解码时回退到 WASM 解码器
+    let decoded: ImageData
+    if (sourceFormat === 'avif') {
+      const { decode } = await import('@jsquash/avif')
+      const res = await decode(buffer)
+      if (!res) throw new Error('AVIF 解码失败')
+      decoded = res
+    } else if (sourceFormat === 'webp') {
+      const { decode } = await import('@jsquash/webp')
+      decoded = await decode(buffer)
+    } else if (sourceFormat === 'jpeg') {
+      const { decode } = await import('@jsquash/jpeg')
+      decoded = await decode(buffer)
+    } else if (sourceFormat === 'png') {
+      const { decode } = await import('@jsquash/png')
+      decoded = await decode(buffer)
+    } else {
+      throw new Error('暂不支持解码该图片格式')
+    }
+
+    const originalWidth = decoded.width
+    const originalHeight = decoded.height
+    assertSafeDimensions(originalWidth, originalHeight)
+
+    const { width, height, resized } = computeTargetDimensions(
+      originalWidth,
+      originalHeight,
+      options.maxWidth,
+      options.maxHeight
+    )
+
+    const srcCanvas = new OffscreenCanvas(originalWidth, originalHeight)
+    const dstCanvas = new OffscreenCanvas(width, height)
+    try {
+      const srcCtx = srcCanvas.getContext('2d')
+      const dstCtx = dstCanvas.getContext('2d')
+      if (!srcCtx || !dstCtx) throw new Error('无法初始化离屏画布上下文')
+      srcCtx.putImageData(decoded, 0, 0)
+
+      let imageData = decoded
+      if (resized || fillWhite) {
+        if (fillWhite) {
+          dstCtx.fillStyle = '#ffffff'
+          dstCtx.fillRect(0, 0, width, height)
+        }
+        dstCtx.imageSmoothingEnabled = true
+        dstCtx.imageSmoothingQuality = 'high'
+        dstCtx.drawImage(srcCanvas, 0, 0, width, height)
+        imageData = dstCtx.getImageData(0, 0, width, height)
+      }
+
+      const thumbnail = await generateThumbnailFromSource(
+        resized || fillWhite ? dstCanvas : srcCanvas,
+        width,
+        height
+      )
+
+      return {
+        imageData,
+        originalWidth,
+        originalHeight,
+        width,
+        height,
+        resized,
+        thumbnail,
+      }
+    } finally {
+      srcCanvas.width = 0
+      srcCanvas.height = 0
+      dstCanvas.width = 0
+      dstCanvas.height = 0
+    }
   }
-
-  const srcCanvas = new OffscreenCanvas(source.width, source.height)
-  const srcCtx = srcCanvas.getContext('2d')
-  if (!srcCtx) throw new Error('无法初始化源画布')
-  srcCtx.putImageData(source, 0, 0)
-
-  const dstCanvas = new OffscreenCanvas(targetWidth, targetHeight)
-  const dstCtx = dstCanvas.getContext('2d')
-  if (!dstCtx) throw new Error('无法初始化目标画布')
-
-  if (fillWhiteBackground) {
-    dstCtx.fillStyle = '#ffffff'
-    dstCtx.fillRect(0, 0, targetWidth, targetHeight)
-  }
-
-  dstCtx.imageSmoothingEnabled = true
-  dstCtx.imageSmoothingQuality = 'high'
-  dstCtx.drawImage(srcCanvas, 0, 0, targetWidth, targetHeight)
-  return dstCtx.getImageData(0, 0, targetWidth, targetHeight)
 }
 
 async function encodeImageData(
@@ -186,7 +340,6 @@ async function encodeImageData(
   if (targetFormat === 'avif') {
     const { encode } = await import('@jsquash/avif')
     if (clampedQ >= 100) {
-      // 无损 AVIF 需显式对齐内部参数以避免编码器告警
       return encode(imageData, {
         lossless: true,
         quality: 100,
@@ -195,7 +348,6 @@ async function encodeImageData(
         speed: 6,
       })
     }
-    // AVIF 在 50-85 区间已有极高画质，speed: 6 兼顾编码速度与体积
     const avifQuality = Math.min(95, Math.max(18, Math.round(clampedQ * 0.86)))
     return encode(imageData, {
       quality: avifQuality,
@@ -215,7 +367,6 @@ async function encodeImageData(
     imageData.data.byteOffset,
     imageData.data.byteOffset + imageData.data.byteLength
   )
-  // 将 10-97 的质量映射为 16-256 调色板颜色数
   const colorCount = Math.max(16, Math.min(256, Math.round((clampedQ / 97) * 256)))
   const quantizedPng = UPNG.encode(
     [rgbaCopy],
@@ -237,12 +388,30 @@ async function encodeImageData(
   }
 }
 
+function isUnsafeSvgUrl(rawValue: string): boolean {
+  const normalized = rawValue.replace(/[\u0000-\u0020]+/g, '').toLowerCase()
+  if (!normalized) return false
+  // 允许 SVG 内部锚点引用（如 #grad1）
+  if (normalized.startsWith('#')) return false
+  // 仅允许安全位图内联 data URI
+  if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(normalized)) {
+    return false
+  }
+  // 拦截 javascript: / vbscript: / data:text/html / 外部 http(s) 或 // 追踪资源
+  return true
+}
+
 async function processSvg(
   req: WorkerRequest,
   startTime: number
 ): Promise<void> {
   const { taskId, fileBuffer, options } = req
-  reportProgress(taskId, 30, '解析 SVG 矢量节点...')
+
+  if (fileBuffer.byteLength > MAX_SVG_FILE_SIZE_BYTES) {
+    throw new Error('SVG 文件超过 5 MB 本地安全上限，请先精简后再试')
+  }
+
+  reportProgress(taskId, 30, '解析并安全清洗 SVG...')
 
   const decoder = new TextDecoder('utf-8')
   const rawSvg = decoder.decode(fileBuffer)
@@ -250,7 +419,6 @@ async function processSvg(
     throw new Error('无效的 SVG 文件，未找到有效的 <svg> 根节点')
   }
 
-  // 提取基础宽高信息用于展示
   let width = 0
   let height = 0
   const vbMatch = rawSvg.match(/viewBox=["']\s*[\d.-]+\s+[\d.-]+\s+([\d.]+)\s+([\d.]+)\s*["']/i)
@@ -264,17 +432,64 @@ async function processSvg(
     height = Math.round(parseFloat(hMatch?.[1] ?? '0') || 0)
   }
 
-  // SVG 始终保持矢量格式以 SVGO 精简（即便全局选择了位图输出格式也不报错）
-  reportProgress(taskId, 60, 'SVGO 精简矢量路径...')
+  reportProgress(taskId, 60, 'SVGO 精简矢量路径与脚本清理...')
   const { optimize } = await import('svgo/browser')
   const floatPrecision = options.quality >= 85 ? 3 : options.quality >= 65 ? 2 : 1
+
+  let sanitizedDangerous = false
 
   let optimizedData: string
   try {
     const result = optimize(rawSvg, {
       multipass: true,
       floatPrecision,
-      plugins: ['preset-default'],
+      plugins: [
+        'preset-default',
+        'removeScripts',
+        {
+          name: 'minitSanitizeSvg',
+          fn: () => ({
+            element: {
+              enter(node, parentNode) {
+                const tagLower = node.name.toLowerCase()
+                if (DANGEROUS_SVG_ELEMENTS.has(tagLower)) {
+                  sanitizedDangerous = true
+                  parentNode.children = parentNode.children.filter(
+                    (child) => child !== node
+                  )
+                  return
+                }
+
+                for (const [attrName, attrValue] of Object.entries(node.attributes)) {
+                  const attrLower = attrName.toLowerCase()
+                  // 剥离所有 on* 事件处理器（如 onload / onerror / onclick）
+                  if (attrLower.startsWith('on')) {
+                    sanitizedDangerous = true
+                    delete node.attributes[attrName]
+                    continue
+                  }
+                  // 清洗危险协议与外部追踪链接
+                  if (URL_ATTRS.has(attrLower) && isUnsafeSvgUrl(attrValue)) {
+                    sanitizedDangerous = true
+                    delete node.attributes[attrName]
+                    continue
+                  }
+                  // 拦截 style 属性里的 javascript: / expression( / 外部 url(...)
+                  if (
+                    attrLower === 'style' &&
+                    /(javascript:|expression\s*\(|url\s*\(\s*['"]?\s*(?:https?:|\/\/))/i.test(
+                      attrValue
+                    )
+                  ) {
+                    sanitizedDangerous = true
+                    delete node.attributes[attrName]
+                  }
+                }
+              },
+            },
+          }),
+        },
+      ],
     })
     optimizedData = result.data
   } catch {
@@ -289,7 +504,9 @@ async function processSvg(
   )
 
   let keptOriginal = false
+  // 如果原 SVG 含危险脚本/外链已被清洗，绝不回退返回带毒原文件
   if (
+    !sanitizedDangerous &&
     options.keepOriginalIfLarger &&
     finalBuffer.byteLength >= fileBuffer.byteLength
   ) {
@@ -315,6 +532,7 @@ async function processSvg(
       width,
       height,
       keptOriginal,
+      sanitized: sanitizedDangerous,
       durationMs: Math.round(performance.now() - startTime),
     },
     [finalBuffer]
@@ -323,49 +541,51 @@ async function processSvg(
 
 async function handleTask(req: WorkerRequest) {
   const startTime = performance.now()
-  const { taskId, fileBuffer, sourceFormat, mimeType, options } = req
+  const { taskId, fileBuffer, mimeType, options } = req
 
   try {
     if (fileBuffer.byteLength === 0) {
       throw new Error('文件为空（0 B），无法压缩')
     }
+    if (fileBuffer.byteLength > MAX_LOCAL_FILE_SIZE_BYTES) {
+      throw new Error('单文件超过 50 MB 本地处理上限，请拆分或等待 Phase 2 云端队列')
+    }
 
-    if (sourceFormat === 'svg') {
-      await processSvg(req, startTime)
+    // 通过二进制文件头魔数校验真实格式，拦截伪造扩展名的非法文件
+    const realFormat = sniffImageFormatFromBytes(fileBuffer)
+    if (!realFormat) {
+      if (req.sourceFormat === 'svg') {
+        throw new Error('无效的 SVG 文件，未找到有效的 <svg> 根节点')
+      }
+      throw new Error('文件内容与图片格式不匹配或已损坏，无法压缩')
+    }
+
+    if (realFormat === 'svg') {
+      await processSvg({ ...req, sourceFormat: 'svg' }, startTime)
       return
     }
 
-    reportProgress(taskId, 15, '解码图片像素...')
-    const { imageData: decoded, width: originalWidth, height: originalHeight } =
-      await decodeToImageData(fileBuffer, sourceFormat, mimeType)
-
     const targetFormat: Exclude<ImageFormat, 'svg'> =
-      options.outputFormat === 'original' ? sourceFormat : options.outputFormat
+      options.outputFormat === 'original' ? realFormat : options.outputFormat
 
-    const { width, height, resized } = computeTargetDimensions(
-      originalWidth,
-      originalHeight,
-      options.maxWidth,
-      options.maxHeight
-    )
-
-    reportProgress(taskId, 35, resized ? '调整尺寸与像素预处理...' : '准备压缩编码...')
-    const preparedImageData = resizeAndComposite(
-      decoded,
-      width,
-      height,
-      targetFormat === 'jpeg'
+    reportProgress(taskId, 20, '解码与单画布预处理...')
+    const prepared = await decodeAndPrepareImage(
+      fileBuffer,
+      realFormat,
+      targetFormat,
+      mimeType,
+      options
     )
 
     reportProgress(taskId, 55, `WASM ${FORMAT_META[targetFormat].label} 编码中...`)
     let encodedBuffer = await encodeImageData(
-      preparedImageData,
+      prepared.imageData,
       targetFormat,
       options.quality
     )
 
-    // 如果用户明确关闭了“移除 EXIF”且为 JPG -> JPG，则回填原始 APP1 EXIF 段
-    if (!options.stripMetadata && sourceFormat === 'jpeg' && targetFormat === 'jpeg') {
+    // 如果用户明确关闭了“移除 EXIF”且为 JPG -> JPG，则回填已校正方向的原始 EXIF 段
+    if (!options.stripMetadata && realFormat === 'jpeg' && targetFormat === 'jpeg') {
       const exifSegment = extractJpegExifSegment(fileBuffer)
       if (exifSegment) {
         encodedBuffer = injectJpegExifSegment(encodedBuffer, exifSegment)
@@ -373,14 +593,14 @@ async function handleTask(req: WorkerRequest) {
     }
 
     reportProgress(taskId, 92, '校验压缩结果...')
-    const formatChanged = targetFormat !== sourceFormat
+    const formatChanged = targetFormat !== realFormat
     let keptOriginal = false
     let finalBuffer = encodedBuffer
 
     if (
       options.keepOriginalIfLarger &&
       !formatChanged &&
-      !resized &&
+      !prepared.resized &&
       encodedBuffer.byteLength >= fileBuffer.byteLength
     ) {
       finalBuffer = fileBuffer
@@ -388,6 +608,11 @@ async function handleTask(req: WorkerRequest) {
     }
 
     const meta = FORMAT_META[targetFormat]
+    const transferList: Transferable[] = [finalBuffer]
+    if (prepared.thumbnail) {
+      transferList.push(prepared.thumbnail.buffer)
+    }
+
     reportProgress(taskId, 100, '完成')
 
     workerCtx.postMessage(
@@ -395,19 +620,21 @@ async function handleTask(req: WorkerRequest) {
         type: 'done',
         taskId,
         buffer: finalBuffer,
+        thumbnailBuffer: prepared.thumbnail?.buffer,
+        thumbnailMimeType: prepared.thumbnail?.mimeType,
         outputFormat: targetFormat,
         mimeType: meta.mime,
         outputExtension: meta.ext,
         originalSize: fileBuffer.byteLength,
         compressedSize: finalBuffer.byteLength,
-        originalWidth,
-        originalHeight,
-        width,
-        height,
+        originalWidth: prepared.originalWidth,
+        originalHeight: prepared.originalHeight,
+        width: prepared.width,
+        height: prepared.height,
         keptOriginal,
         durationMs: Math.round(performance.now() - startTime),
       },
-      [finalBuffer]
+      transferList
     )
   } catch (err) {
     const message =

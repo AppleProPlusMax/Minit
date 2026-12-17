@@ -25,6 +25,8 @@ export interface CompressionOptions {
 
 export interface CompressionResult {
   blob: Blob
+  /** 列表专用轻量缩略图（<=128px，显著降低批量 4K 图片时的显存占用） */
+  thumbnailBlob?: Blob
   outputFormat: ImageFormat
   mimeType: string
   outputExtension: string
@@ -35,6 +37,8 @@ export interface CompressionResult {
   width: number
   height: number
   keptOriginal: boolean
+  /** 若清除了 SVG 内的危险脚本或外部跟踪引用则为 true */
+  sanitized?: boolean
   durationMs: number
   executionMode: ExecutionMode
 }
@@ -46,6 +50,8 @@ export interface ImageTask {
   sourceFormat: ImageFormat
   originalSize: number
   originalUrl: string
+  /** 列表渲染专用轻量缩略图 URL */
+  thumbnailUrl?: string
   status: TaskStatus
   progress: number
   stage?: string

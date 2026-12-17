@@ -68,6 +68,9 @@ function revokeTaskUrls(task: ImageTask, includeOriginal = true) {
   if (task.compressedUrl) {
     URL.revokeObjectURL(task.compressedUrl)
   }
+  if (task.thumbnailUrl) {
+    URL.revokeObjectURL(task.thumbnailUrl)
+  }
   if (includeOriginal && task.originalUrl) {
     URL.revokeObjectURL(task.originalUrl)
   }
@@ -138,26 +141,33 @@ export const useTaskStore = create<TaskStoreState>((set, get) => {
         activeControllers.delete(taskId)
 
         const compressedUrl = URL.createObjectURL(result.blob)
+        const thumbnailUrl = result.thumbnailBlob
+          ? URL.createObjectURL(result.thumbnailBlob)
+          : undefined
         set((state) => {
           const exists = state.tasks.some((t) => t.id === taskId)
           if (!exists) {
             URL.revokeObjectURL(compressedUrl)
+            if (thumbnailUrl) URL.revokeObjectURL(thumbnailUrl)
             return state
           }
           return {
-            tasks: state.tasks.map((t) =>
-              t.id === taskId
-                ? {
-                    ...t,
-                    status: 'done',
-                    progress: 100,
-                    stage: '完成',
-                    result,
-                    compressedUrl,
-                    error: undefined,
-                  }
-                : t
-            ),
+            tasks: state.tasks.map((t) => {
+              if (t.id !== taskId) return t
+              if (t.thumbnailUrl && thumbnailUrl) {
+                URL.revokeObjectURL(t.thumbnailUrl)
+              }
+              return {
+                ...t,
+                status: 'done',
+                progress: 100,
+                stage: '完成',
+                result,
+                compressedUrl,
+                thumbnailUrl: thumbnailUrl ?? t.thumbnailUrl,
+                error: undefined,
+              }
+            }),
           }
         })
       })

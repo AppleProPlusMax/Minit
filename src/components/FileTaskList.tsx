@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import {
   AlertCircle,
   ArrowRight,
@@ -7,8 +7,10 @@ import {
   Copy,
   Download,
   Eye,
+  ImageOff,
   Loader2,
   RotateCcw,
+  ShieldCheck,
   Trash2,
   X,
 } from 'lucide-react'
@@ -22,7 +24,7 @@ import {
   formatDuration,
 } from '../utils/format'
 
-function TaskRow({ task }: { task: ImageTask }) {
+const TaskRow = memo(function TaskRow({ task }: { task: ImageTask }) {
   const appendSuffix = useTaskStore((s) => s.appendFilenameSuffix)
   const openCompare = useTaskStore((s) => s.openCompare)
   const cancelTask = useTaskStore((s) => s.cancelTask)
@@ -32,8 +34,15 @@ function TaskRow({ task }: { task: ImageTask }) {
 
   const [copied, setCopied] = useState(false)
   const [downloaded, setDownloaded] = useState(false)
+  const [thumbBroken, setThumbBroken] = useState(false)
   const copyTimerRef = useRef<number | null>(null)
   const downloadTimerRef = useRef<number | null>(null)
+
+  const thumbSrc = task.thumbnailUrl || task.compressedUrl || task.originalUrl
+
+  useEffect(() => {
+    setThumbBroken(false)
+  }, [thumbSrc])
 
   useEffect(() => {
     return () => {
@@ -102,11 +111,20 @@ function TaskRow({ task }: { task: ImageTask }) {
           title={task.status === 'done' ? '点击对比前后画质' : task.name}
           className="checkerboard relative h-14 w-14 shrink-0 overflow-hidden rounded-xl border border-slate-200/80 cursor-pointer disabled:cursor-default dark:border-slate-700/80"
         >
-          <img
-            src={task.compressedUrl || task.originalUrl}
-            alt={task.name}
-            className="h-full w-full object-cover"
-          />
+          {thumbBroken ? (
+            <span className="flex h-full w-full items-center justify-center bg-slate-100 text-slate-400 dark:bg-slate-800 dark:text-slate-500">
+              <ImageOff className="h-5 w-5" />
+            </span>
+          ) : (
+            <img
+              src={thumbSrc}
+              alt={task.name}
+              loading="lazy"
+              decoding="async"
+              onError={() => setThumbBroken(true)}
+              className="h-full w-full object-cover"
+            />
+          )}
           {task.status === 'done' && (
             <span className="absolute inset-0 flex items-center justify-center bg-slate-900/45 text-white opacity-0 transition group-hover:opacity-100">
               <Eye className="h-4 w-4" />
@@ -194,6 +212,16 @@ function TaskRow({ task }: { task: ImageTask }) {
                 ) : (
                   <span className="inline-flex items-center rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
                     0%
+                  </span>
+                )}
+
+                {result.sanitized && (
+                  <span
+                    title="已自动剥离 SVG 中的脚本或外部追踪链接"
+                    className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300"
+                  >
+                    <ShieldCheck className="h-3 w-3" />
+                    已清理风险脚本
                   </span>
                 )}
 
@@ -307,7 +335,7 @@ function TaskRow({ task }: { task: ImageTask }) {
       </div>
     </div>
   )
-}
+})
 
 export function FileTaskList() {
   const tasks = useTaskStore((s) => s.tasks)

@@ -1,3 +1,5 @@
+import { MAX_BATCH_SCAN_FILES, MAX_DIRECTORY_DEPTH } from './security'
+
 const MIME_TO_EXT: Record<string, string> = {
   'image/jpeg': 'jpg',
   'image/jpg': 'jpg',
@@ -26,7 +28,11 @@ export async function extractFilesFromDataTransfer(
 
   const collected: File[] = []
 
-  async function walkEntry(entry: FileSystemEntry): Promise<void> {
+  async function walkEntry(entry: FileSystemEntry, depth: number): Promise<void> {
+    if (collected.length >= MAX_BATCH_SCAN_FILES || depth > MAX_DIRECTORY_DEPTH) {
+      return
+    }
+
     if (entry.isFile) {
       const fileEntry = entry as FileSystemFileEntry
       const file = await new Promise<File | null>((resolve) => {
@@ -35,7 +41,9 @@ export async function extractFilesFromDataTransfer(
           () => resolve(null)
         )
       })
-      if (file) collected.push(file)
+      if (file && collected.length < MAX_BATCH_SCAN_FILES) {
+        collected.push(file)
+      }
       return
     }
 
@@ -50,18 +58,20 @@ export async function extractFilesFromDataTransfer(
           )
         })
 
-      while (true) {
+      while (collected.length < MAX_BATCH_SCAN_FILES) {
         const batch = await readBatch()
         if (batch.length === 0) break
         for (const child of batch) {
-          await walkEntry(child)
+          if (collected.length >= MAX_BATCH_SCAN_FILES) break
+          await walkEntry(child, depth + 1)
         }
       }
     }
   }
 
   for (const entry of entries) {
-    await walkEntry(entry)
+    if (collected.length >= MAX_BATCH_SCAN_FILES) break
+    await walkEntry(entry, 0)
   }
 
   return collected

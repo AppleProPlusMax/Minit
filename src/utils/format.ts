@@ -1,4 +1,5 @@
 import { FORMAT_META, type ImageFormat } from '../engines/types'
+import { sanitizeFilenameBase } from './security'
 
 export function formatBytes(bytes: number, decimals = 1): string {
   if (bytes <= 0) return '0 B'
@@ -41,8 +42,9 @@ export function buildOutputFilename(
   outputFormat: ImageFormat,
   addSuffix = false
 ): string {
-  const dotIdx = originalName.lastIndexOf('.')
-  const baseName = dotIdx > 0 ? originalName.slice(0, dotIdx) : originalName
+  const safeName = sanitizeFilenameBase(originalName)
+  const dotIdx = safeName.lastIndexOf('.')
+  const baseName = dotIdx > 0 ? safeName.slice(0, dotIdx) : safeName
   const ext = FORMAT_META[outputFormat].ext
   return addSuffix ? `${baseName}.minit.${ext}` : `${baseName}.${ext}`
 }

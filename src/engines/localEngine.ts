@@ -23,7 +23,11 @@ interface WorkerSlot {
   busy: boolean
   postedToWorker: boolean
   activeJob: QueuedJob | null
+  idleTimer: number | null
 }
+
+/** 多余空闲 Worker 存活时长（60 秒后回收以释放 WASM 堆内存，保留 1 个热 Worker 保证秒开） */
+const WORKER_IDLE_TIMEOUT_MS = 60_000
 
 export class LocalWorkerEngine implements CompressionEngine {
   readonly mode = 'local' as const
@@ -86,6 +90,7 @@ export class LocalWorkerEngine implements CompressionEngine {
       busy: false,
       postedToWorker: false,
       activeJob: null,
+      idleTimer: null,
     }
 
     worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
@@ -105,8 +110,13 @@ export class LocalWorkerEngine implements CompressionEngine {
 
       if (data.type === 'done') {
         const blob = new Blob([data.buffer], { type: data.mimeType })
+        const thumbnailBlob =
+          data.thumbnailBuffer && data.thumbnailMimeType
+            ? new Blob([data.thumbnailBuffer], { type: data.thumbnailMimeType })
+            : undefined
         job.resolve({
           blob,
+          thumbnailBlob,
           outputFormat: data.outputFormat,
           mimeType: data.mimeType,
           outputExtension: data.outputExtension,
@@ -117,6 +127,7 @@ export class LocalWorkerEngine implements CompressionEngine {
           width: data.width,
           height: data.height,
           keptOriginal: data.keptOriginal,
+          sanitized: data.sanitized,
           durationMs: data.durationMs,
           executionMode: 'local',
         })
@@ -124,6 +135,7 @@ export class LocalWorkerEngine implements CompressionEngine {
         job.reject(new Error(data.error))
       }
 
+      this.scheduleIdleReclaim(slot)
       this.dispatch()
     }
 
@@ -163,6 +175,7 @@ export class LocalWorkerEngine implements CompressionEngine {
   }
 
   private async runJobOnSlot(slot: WorkerSlot, job: QueuedJob) {
+    this.clearIdleTimer(slot)
     slot.busy = true
     slot.postedToWorker = false
     slot.activeJob = job
@@ -222,13 +235,34 @@ export class LocalWorkerEngine implements CompressionEngine {
         // 尚在主线程读取 arrayBuffer 阶段，复用 Worker 避免重复加载 WASM
         activeSlot.activeJob = null
         activeSlot.busy = false
+        this.scheduleIdleReclaim(activeSlot)
       }
       job.reject(new DOMException('任务已取消', 'AbortError'))
       this.dispatch()
     }
   }
 
+  private clearIdleTimer(slot: WorkerSlot) {
+    if (slot.idleTimer !== null) {
+      window.clearTimeout(slot.idleTimer)
+      slot.idleTimer = null
+    }
+  }
+
+  private scheduleIdleReclaim(slot: WorkerSlot) {
+    this.clearIdleTimer(slot)
+    if (typeof window === 'undefined') return
+    slot.idleTimer = window.setTimeout(() => {
+      slot.idleTimer = null
+      // 保留至少 1 个热 Worker，回收多余空闲 Worker 释放 WASM 内存
+      if (!slot.busy && this.queue.length === 0 && this.slots.length > 1) {
+        this.terminateAndRemoveSlot(slot)
+      }
+    }, WORKER_IDLE_TIMEOUT_MS)
+  }
+
   private terminateAndRemoveSlot(slot: WorkerSlot) {
+    this.clearIdleTimer(slot)
     slot.worker.terminate()
     slot.activeJob = null
     slot.busy = false
@@ -248,6 +282,7 @@ export class LocalWorkerEngine implements CompressionEngine {
 
   dispose() {
     for (const slot of [...this.slots]) {
+      this.clearIdleTimer(slot)
       slot.worker.terminate()
     }
     this.slots.length = 0

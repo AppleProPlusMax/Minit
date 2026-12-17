@@ -1,4 +1,3 @@
-import JSZip from 'jszip'
 import type { ImageTask } from '../engines/types'
 import { buildOutputFilename } from './format'
 
@@ -27,6 +26,8 @@ export async function downloadTasksAsZip(
   const doneTasks = tasks.filter((t) => t.status === 'done' && t.result)
   if (doneTasks.length === 0) return 0
 
+  // 按需懒加载 JSZip，显著缩小首屏主包体积
+  const { default: JSZip } = await import('jszip')
   const zip = new JSZip()
   const usedNames = new Map<string, number>()
 

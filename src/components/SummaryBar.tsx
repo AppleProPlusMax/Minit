@@ -41,6 +41,7 @@ export function SummaryBar() {
     if (doneTasks.length === 0 || zipping) return
     if (doneTasks.length === 1) {
       downloadSingleTask(doneTasks[0], appendSuffix)
+      showNotice('success', '已开始下载瘦身后的图片')
       return
     }
     try {
@@ -69,51 +70,56 @@ export function SummaryBar() {
         className="hidden"
       />
 
-      {/* 左侧统计汇总 */}
-      <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
-        <div>
-          <div className="flex items-center gap-2 text-xs font-medium text-slate-500 dark:text-slate-400">
-            <span>
-              已完成 <strong className="text-slate-900 dark:text-white">{doneTasks.length}</strong> / {tasks.length} 张
-            </span>
-            {activeCount > 0 && (
-              <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:bg-amber-950/60 dark:text-amber-300">
-                <Loader2 className="h-3 w-3 animate-spin" />
-                处理中 {activeCount}
-              </span>
-            )}
-          </div>
-
-          <div className="mt-1 flex flex-wrap items-center gap-2">
-            {doneTasks.length > 0 ? (
-              <>
-                <span className="text-sm font-medium text-slate-500 line-through decoration-slate-300 dark:text-slate-400 dark:decoration-slate-600">
-                  {formatBytes(totalOriginal)}
-                </span>
-                <ArrowRight className="h-3.5 w-3.5 text-slate-400" />
-                <span className="text-base font-bold text-slate-900 dark:text-white">
-                  {formatBytes(totalCompressed)}
-                </span>
-                {savedBytes > 0 ? (
+      {/* 左侧：一目了然的瘦身成果 */}
+      <div className="min-w-0">
+        {doneTasks.length > 0 ? (
+          <>
+            <div className="flex flex-wrap items-center gap-2">
+              {savedBytes > 0 ? (
+                <>
+                  <span className="text-base font-extrabold tracking-tight text-slate-900 sm:text-lg dark:text-white">
+                    已瘦身 {formatBytes(savedBytes)}
+                  </span>
                   <span className="inline-flex items-center rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-bold text-emerald-700 dark:bg-emerald-950/80 dark:text-emerald-300">
-                    共省 {formatBytes(savedBytes)} (-{savedPercent}%)
+                    -{savedPercent}%
                   </span>
-                ) : (
-                  <span className="inline-flex items-center rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-                    体积已是最优
-                  </span>
-                )}
-              </>
-            ) : (
-              <span className="text-sm text-slate-500 dark:text-slate-400">
-                正在队列中本地计算瘦身体积...
+                </>
+              ) : (
+                <span className="text-base font-bold text-slate-900 dark:text-white">
+                  全部图片均已最优
+                </span>
+              )}
+              {activeCount > 0 && (
+                <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:bg-amber-950/60 dark:text-amber-300">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  还有 {activeCount} 张处理中
+                </span>
+              )}
+            </div>
+
+            <div className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
+              <span>
+                共 <strong className="text-slate-700 dark:text-slate-200">{doneTasks.length}</strong>/{tasks.length} 张
               </span>
-            )}
+              <span className="text-slate-300 dark:text-slate-700">·</span>
+              <span className="line-through decoration-slate-300 dark:decoration-slate-600">
+                {formatBytes(totalOriginal)}
+              </span>
+              <ArrowRight className="h-3 w-3 text-slate-400" />
+              <span className="font-semibold text-slate-700 dark:text-slate-200">
+                {formatBytes(totalCompressed)}
+              </span>
+            </div>
+          </>
+        ) : (
+          <div className="flex items-center gap-2 text-sm font-medium text-slate-600 dark:text-slate-300">
+            <Loader2 className="h-4 w-4 animate-spin text-emerald-500" />
+            <span>正在本地并发瘦身 {tasks.length} 张图片...</span>
           </div>
-        </div>
+        )}
       </div>
 
-      {/* 右侧操作按钮 */}
+      {/* 右侧：主次分明的操作区 */}
       <div className="flex flex-wrap items-center gap-2">
         <button
           type="button"
@@ -121,37 +127,35 @@ export function SummaryBar() {
           className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 transition hover:border-slate-300 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-200 dark:hover:bg-slate-800"
         >
           <Plus className="h-3.5 w-3.5" />
-          添加图片
+          添加
         </button>
 
-        <button
-          type="button"
-          onClick={recompressAll}
-          className={`inline-flex cursor-pointer items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold transition ${
-            optionsDirty
-              ? 'border border-amber-300 bg-amber-50 text-amber-800 shadow-xs hover:bg-amber-100 dark:border-amber-700/70 dark:bg-amber-950/60 dark:text-amber-300 dark:hover:bg-amber-950'
-              : 'border border-slate-200 bg-white text-slate-700 hover:border-slate-300 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-200 dark:hover:bg-slate-800'
-          }`}
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${optionsDirty ? 'text-amber-600 dark:text-amber-400' : ''}`} />
-          {optionsDirty ? '应用参数重压' : '全部重压'}
-        </button>
+        {optionsDirty && (
+          <button
+            type="button"
+            onClick={() => recompressAll()}
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-800 shadow-xs transition hover:bg-amber-100 dark:border-amber-700/70 dark:bg-amber-950/60 dark:text-amber-300 dark:hover:bg-amber-950"
+          >
+            <RefreshCw className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+            应用参数重压
+          </button>
+        )}
 
         <button
           type="button"
           onClick={clearTasks}
-          title="清空所有任务"
+          title="清空列表"
           className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-500 transition hover:border-rose-200 hover:bg-rose-50 hover:text-rose-600 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-400 dark:hover:border-rose-900/70 dark:hover:bg-rose-950/50 dark:hover:text-rose-400"
         >
           <Trash2 className="h-3.5 w-3.5" />
-          <span className="hidden sm:inline">清空</span>
+          <span>清空</span>
         </button>
 
         <button
           type="button"
           disabled={doneTasks.length === 0 || zipping}
           onClick={handleBatchDownload}
-          className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white shadow-sm shadow-emerald-600/20 transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-emerald-500 dark:text-slate-950 dark:hover:bg-emerald-400"
+          className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white shadow-sm shadow-emerald-600/20 transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-emerald-500 dark:text-slate-950 dark:hover:bg-emerald-400"
         >
           {zipping ? (
             <Loader2 className="h-3.5 w-3.5 animate-spin" />

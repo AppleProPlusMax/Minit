@@ -158,15 +158,18 @@ export function App() {
         {!hasTasks ? (
           <Dropzone variant="hero" onFilesAdded={addFiles} />
         ) : (
-          <div className="space-y-5">
+          <div className="space-y-4">
             <SummaryBar />
 
-            <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-[310px_minmax(0,1fr)]">
-              <SettingsPanel />
-
-              <div className="space-y-3">
+            {/* 符合人体工学的“左内容列表 + 右属性调节”布局 */}
+            <div className="grid grid-cols-1 items-start gap-5 lg:grid-cols-[minmax(0,1fr)_316px]">
+              <div className="order-2 space-y-3 lg:order-1">
                 <FileTaskList />
                 <Dropzone variant="compact" onFilesAdded={addFiles} />
+              </div>
+
+              <div className="order-1 lg:order-2">
+                <SettingsPanel />
               </div>
             </div>
           </div>

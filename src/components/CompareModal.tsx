@@ -1,14 +1,18 @@
 import { useEffect, useRef, useState } from 'react'
 import {
   ArrowLeftRight,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
   Download,
   Loader2,
-  RefreshCw,
   X,
   ZoomIn,
 } from 'lucide-react'
 import { FORMAT_META } from '../engines/types'
 import { useTaskStore } from '../store/useTaskStore'
+import { copyTaskResultToClipboard } from '../utils/clipboard'
 import { downloadSingleTask } from '../utils/download'
 import { calcSavingsPercent, formatBytes } from '../utils/format'
 
@@ -16,35 +20,61 @@ type ZoomMode = 'fit' | 1 | 2
 
 export function CompareModal() {
   const compareTaskId = useTaskStore((s) => s.compareTaskId)
-  const task = useTaskStore((s) =>
-    s.compareTaskId ? s.tasks.find((t) => t.id === s.compareTaskId) ?? null : null
-  )
+  const tasks = useTaskStore((s) => s.tasks)
   const appendSuffix = useTaskStore((s) => s.appendFilenameSuffix)
   const closeCompare = useTaskStore((s) => s.closeCompare)
+  const stepCompare = useTaskStore((s) => s.stepCompare)
   const recompressTask = useTaskStore((s) => s.recompressTask)
+  const showNotice = useTaskStore((s) => s.showNotice)
+
+  const task = compareTaskId
+    ? tasks.find((t) => t.id === compareTaskId) ?? null
+    : null
+  const comparableTasks = tasks.filter(
+    (t) => t.status === 'done' || t.id === compareTaskId
+  )
+  const currentIndex = comparableTasks.findIndex((t) => t.id === compareTaskId)
+  const hasMultiple = comparableTasks.length > 1
 
   const [split, setSplit] = useState(50)
   const [zoom, setZoom] = useState<ZoomMode>('fit')
   const [localQuality, setLocalQuality] = useState(76)
+  const [copied, setCopied] = useState(false)
   const stageRef = useRef<HTMLDivElement>(null)
   const draggingRef = useRef(false)
+  const qualityDebounceRef = useRef<number | null>(null)
 
   useEffect(() => {
     if (task) {
       setLocalQuality(task.appliedOptions.quality)
       setSplit(50)
       setZoom('fit')
+      setCopied(false)
+    }
+    return () => {
+      if (qualityDebounceRef.current !== null) {
+        window.clearTimeout(qualityDebounceRef.current)
+        qualityDebounceRef.current = null
+      }
     }
   }, [compareTaskId])
 
   useEffect(() => {
     if (!task) return
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') closeCompare()
+      if (e.key === 'Escape') {
+        closeCompare()
+      } else if (e.key === 'ArrowLeft' && hasMultiple) {
+        e.preventDefault()
+        stepCompare(-1)
+      } else if (e.key === 'ArrowRight' && hasMultiple) {
+        e.preventDefault()
+        stepCompare(1)
+      }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [task, closeCompare])
+  }, [task, hasMultiple, closeCompare, stepCompare])
 
   if (!task) return null
 
@@ -53,7 +83,6 @@ export function CompareModal() {
   const savings = result
     ? calcSavingsPercent(result.originalSize, result.compressedSize)
     : 0
-  const qualityChanged = localQuality !== task.appliedOptions.quality
 
   const updateSplitFromClientX = (clientX: number) => {
     const rect = stageRef.current?.getBoundingClientRect()
@@ -80,12 +109,38 @@ export function CompareModal() {
     }
   }
 
-  const handleApplySingleQuality = () => {
-    recompressTask(task.id, {
-      ...task.appliedOptions,
-      preset: 'custom',
-      quality: localQuality,
-    })
+  const handleQualityChange = (nextQuality: number) => {
+    setLocalQuality(nextQuality)
+    if (qualityDebounceRef.current !== null) {
+      window.clearTimeout(qualityDebounceRef.current)
+    }
+    qualityDebounceRef.current = window.setTimeout(() => {
+      qualityDebounceRef.current = null
+      recompressTask(task.id, {
+        ...task.appliedOptions,
+        preset: 'custom',
+        quality: nextQuality,
+      })
+    }, 300)
+  }
+
+  const handleCopy = async () => {
+    try {
+      const kind = await copyTaskResultToClipboard(task)
+      setCopied(true)
+      showNotice(
+        'success',
+        kind === 'svg'
+          ? '已复制精简后的 SVG 代码'
+          : '已复制图片到剪贴板，可直接 Ctrl+V 粘贴'
+      )
+      window.setTimeout(() => setCopied(false), 1800)
+    } catch (err) {
+      showNotice(
+        'warning',
+        err instanceof Error ? err.message : '复制失败，请直接下载图片'
+      )
+    }
   }
 
   const displayW = result?.width || 0
@@ -112,14 +167,45 @@ export function CompareModal() {
       >
         {/* 弹窗顶栏 */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200/80 px-5 py-3.5 dark:border-slate-800">
-          <div className="min-w-0">
-            <h3 className="truncate text-sm font-bold text-slate-900 dark:text-white">
-              {task.name}
-            </h3>
-            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-              左右拖动滑杆对比画质细节
-              {result && result.width > 0 ? ` · 输出尺寸 ${result.width}×${result.height}` : ''}
-            </p>
+          <div className="flex min-w-0 items-center gap-3">
+            {hasMultiple && (
+              <div className="flex items-center gap-1 rounded-xl border border-slate-200 bg-slate-50 p-0.5 dark:border-slate-700 dark:bg-slate-800">
+                <button
+                  type="button"
+                  onClick={() => stepCompare(-1)}
+                  aria-label="上一张"
+                  title="上一张 (←)"
+                  className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-slate-600 transition hover:bg-white hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-700 dark:hover:text-white"
+                >
+                  <ChevronLeft className="h-4 w-4" />
+                </button>
+                <span className="px-1.5 font-mono text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                  {currentIndex + 1}/{comparableTasks.length}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => stepCompare(1)}
+                  aria-label="下一张"
+                  title="下一张 (→)"
+                  className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-slate-600 transition hover:bg-white hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-700 dark:hover:text-white"
+                >
+                  <ChevronRight className="h-4 w-4" />
+                </button>
+              </div>
+            )}
+
+            <div className="min-w-0">
+              <h3 className="truncate text-sm font-bold text-slate-900 dark:text-white">
+                {task.name}
+              </h3>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                拖动中线对比细节
+                {result && result.width > 0
+                  ? ` · ${result.width}×${result.height}`
+                  : ''}
+                {hasMultiple ? ' · 键盘 ← / → 切换' : ''}
+              </p>
+            </div>
           </div>
 
           <div className="flex items-center gap-2">
@@ -193,7 +279,8 @@ export function CompareModal() {
 
               {/* 左右标签 */}
               <span className="pointer-events-none absolute left-3 top-3 rounded-lg bg-slate-950/75 px-2.5 py-1 text-[11px] font-semibold text-white backdrop-blur-xs">
-                原图 · {FORMAT_META[task.sourceFormat].label} · {formatBytes(task.originalSize)}
+                原图 · {FORMAT_META[task.sourceFormat].label} ·{' '}
+                {formatBytes(task.originalSize)}
               </span>
 
               {result && (
@@ -227,52 +314,57 @@ export function CompareModal() {
           </div>
         </div>
 
-        {/* 底部单图画质微调与导出栏 */}
+        {/* 底部单图画质微调（松手自动预览）与快捷导出栏 */}
         <div className="flex flex-col justify-between gap-3 border-t border-slate-200/80 bg-slate-50/80 px-5 py-3.5 sm:flex-row sm:items-center dark:border-slate-800 dark:bg-slate-900/80">
           <div className="flex flex-wrap items-center gap-3">
             <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
-              单图画质微调
+              单图画质
             </span>
-            <div className="flex items-center gap-2.5">
+            <div className="relative flex w-40 items-center">
+              <div className="pointer-events-none absolute inset-x-0 h-1.5 overflow-hidden rounded-full bg-slate-200 dark:bg-slate-700">
+                <div
+                  className="h-full bg-emerald-500 transition-all"
+                  style={{ width: `${((localQuality - 10) / 90) * 100}%` }}
+                />
+              </div>
               <input
                 type="range"
                 min={10}
                 max={100}
                 step={1}
                 value={localQuality}
-                onChange={(e) => setLocalQuality(parseInt(e.target.value, 10))}
-                className="minit-range w-36 bg-slate-200 dark:bg-slate-700"
+                onChange={(e) =>
+                  handleQualityChange(parseInt(e.target.value, 10))
+                }
+                className="minit-range relative z-10 w-full"
               />
-              <span className="w-10 font-mono text-xs font-bold text-emerald-700 dark:text-emerald-400">
-                {localQuality}%
-              </span>
             </div>
-            {qualityChanged && (
-              <button
-                type="button"
-                disabled={isProcessing}
-                onClick={handleApplySingleQuality}
-                className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-amber-500 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-amber-600 disabled:opacity-50"
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-                仅重压此图
-              </button>
-            )}
+            <span className="rounded-md bg-emerald-50 px-2 py-0.5 font-mono text-xs font-bold text-emerald-700 dark:bg-emerald-950/80 dark:text-emerald-300">
+              {localQuality}%
+            </span>
+            <span className="text-[11px] text-slate-400">拖动即刷新预览</span>
           </div>
 
           <div className="flex items-center justify-end gap-2">
             <button
               type="button"
-              onClick={closeCompare}
-              className="cursor-pointer rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-600 transition hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
+              disabled={!result || isProcessing}
+              onClick={handleCopy}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 transition hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
             >
-              关闭
+              {copied ? (
+                <Check className="h-3.5 w-3.5 text-emerald-500" />
+              ) : (
+                <Copy className="h-3.5 w-3.5" />
+              )}
+              {copied ? '已复制' : '复制图片'}
             </button>
+
             <button
               type="button"
               disabled={!result || isProcessing}
               onClick={() => downloadSingleTask(task, appendSuffix)}
-              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-emerald-500 dark:text-slate-950 dark:hover:bg-emerald-400"
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white shadow-xs transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-emerald-500 dark:text-slate-950 dark:hover:bg-emerald-400"
             >
               <Download className="h-3.5 w-3.5" />
               下载此图

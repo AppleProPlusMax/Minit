@@ -2,11 +2,17 @@ import { useRef, useState } from 'react'
 import {
   Archive,
   Cpu,
+  FolderUp,
   ImagePlus,
-  Layers,
   SplitSquareHorizontal,
   Upload,
 } from 'lucide-react'
+import {
+  PRESET_CONFIGS,
+  type OutputFormatOption,
+  type PresetKey,
+} from '../engines/types'
+import { useTaskStore } from '../store/useTaskStore'
 import { extractFilesFromDataTransfer } from '../utils/files'
 
 interface DropzoneProps {
@@ -16,10 +22,22 @@ interface DropzoneProps {
 
 const SUPPORTED_FORMATS = ['JPG', 'PNG', 'WebP', 'AVIF', 'SVG']
 
+const QUICK_FORMATS: Array<{ value: OutputFormatOption; label: string }> = [
+  { value: 'original', label: '原格式' },
+  { value: 'webp', label: 'WebP' },
+  { value: 'avif', label: 'AVIF' },
+  { value: 'jpeg', label: 'JPG' },
+  { value: 'png', label: 'PNG' },
+]
+
 export function Dropzone({ variant, onFilesAdded }: DropzoneProps) {
   const inputRef = useRef<HTMLInputElement>(null)
   const [isDragging, setIsDragging] = useState(false)
   const dragDepthRef = useRef(0)
+
+  const options = useTaskStore((s) => s.options)
+  const applyPreset = useTaskStore((s) => s.applyPreset)
+  const updateOptions = useTaskStore((s) => s.updateOptions)
 
   const handleDragEnter = (e: React.DragEvent) => {
     e.preventDefault()
@@ -82,10 +100,10 @@ export function Dropzone({ variant, onFilesAdded }: DropzoneProps) {
             triggerSelect()
           }
         }}
-        className={`group flex cursor-pointer items-center justify-center gap-3 rounded-2xl border-2 border-dashed px-4 py-4 text-sm transition-all ${
+        className={`group flex cursor-pointer items-center justify-center gap-2.5 rounded-2xl border-2 border-dashed px-4 py-3.5 text-xs sm:text-sm transition-all ${
           isDragging
             ? 'border-emerald-500 bg-emerald-50/80 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300'
-            : 'border-slate-200 bg-white/70 text-slate-500 hover:border-emerald-400/80 hover:bg-emerald-50/30 hover:text-slate-700 dark:border-slate-800 dark:bg-slate-900/50 dark:text-slate-400 dark:hover:border-emerald-500/60 dark:hover:bg-emerald-950/20 dark:hover:text-slate-200'
+            : 'border-slate-200/90 bg-white/70 text-slate-500 hover:border-emerald-400/80 hover:bg-emerald-50/30 hover:text-slate-700 dark:border-slate-800 dark:bg-slate-900/50 dark:text-slate-400 dark:hover:border-emerald-500/60 dark:hover:bg-emerald-950/20 dark:hover:text-slate-200'
         }`}
       >
         <input
@@ -98,7 +116,7 @@ export function Dropzone({ variant, onFilesAdded }: DropzoneProps) {
         />
         <ImagePlus className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
         <span>
-          继续拖入图片/文件夹，点击选择，或直接按{' '}
+          拖入更多图片或文件夹，点击添加，或直接{' '}
           <kbd className="rounded border border-slate-300 bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300">
             Ctrl+V
           </kbd>{' '}
@@ -109,27 +127,78 @@ export function Dropzone({ variant, onFilesAdded }: DropzoneProps) {
   }
 
   return (
-    <section className="mx-auto flex w-full max-w-4xl flex-col items-center py-8 sm:py-14">
-      {/* Hero 文案 */}
-      <div className="mb-8 text-center sm:mb-10">
-        <div className="mb-4 inline-flex items-center gap-1.5 rounded-full border border-slate-200/80 bg-white px-3 py-1 text-xs font-medium text-slate-600 shadow-2xs dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300">
-          <Layers className="h-3.5 w-3.5 text-emerald-500" />
-          <span>WebAssembly 本地算力 · 无需上传 · 零等待</span>
-        </div>
-        <h1 className="text-3xl font-extrabold tracking-tight text-slate-900 sm:text-5xl dark:text-white">
+    <section className="mx-auto flex w-full max-w-4xl flex-col items-center py-5 sm:py-9">
+      {/* 精炼 Hero 文案 */}
+      <div className="mb-6 text-center sm:mb-7">
+        <h1 className="text-3xl font-extrabold tracking-tight text-slate-900 sm:text-4xl lg:text-[42px] dark:text-white">
           让图片轻装上阵，
           <span className="bg-gradient-to-r from-emerald-600 to-teal-500 bg-clip-text text-transparent dark:from-emerald-400 dark:to-teal-300">
             不离开浏览器
           </span>
         </h1>
-        <p className="mx-auto mt-3.5 max-w-xl text-sm leading-relaxed text-slate-500 sm:text-base dark:text-slate-400">
-          支持批量压缩与格式转换，内置 MozJPEG、OxiPNG、WebP、AVIF 与 SVGO 引擎。
-          <br className="hidden sm:inline" />
-          所有运算均在你的设备本地完成，文件隐私百分百可控。
+        <p className="mx-auto mt-2.5 max-w-2xl text-sm text-slate-500 sm:text-base dark:text-slate-400">
+          内置 MozJPEG、OxiPNG、WebP、AVIF 与 SVGO 本地引擎，拖入即压、零上传等待。
         </p>
       </div>
 
-      {/* 主拖拽区域 */}
+      {/* 上传前快捷预设栏：让人可以在拖图前就顺手定好强度与格式 */}
+      <div className="mb-4 flex w-full flex-wrap items-center justify-center gap-x-4 gap-y-2.5 rounded-2xl border border-slate-200/80 bg-white/90 px-4 py-2.5 shadow-2xs dark:border-slate-800/80 dark:bg-slate-900/80">
+        <div className="flex items-center gap-1.5">
+          <span className="text-xs font-medium text-slate-400 dark:text-slate-500">
+            强度
+          </span>
+          <div className="flex items-center gap-1 rounded-xl bg-slate-100/90 p-0.5 dark:bg-slate-800/90">
+            {(
+              Object.keys(PRESET_CONFIGS) as Array<Exclude<PresetKey, 'custom'>>
+            ).map((key) => {
+              const active = options.preset === key
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => applyPreset(key)}
+                  className={`cursor-pointer rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
+                    active
+                      ? 'bg-white text-emerald-700 shadow-2xs dark:bg-slate-700 dark:text-emerald-300'
+                      : 'text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
+                  }`}
+                >
+                  {PRESET_CONFIGS[key].label.slice(0, 2)}
+                </button>
+              )
+            })}
+          </div>
+        </div>
+
+        <span className="hidden h-4 w-px bg-slate-200 sm:block dark:bg-slate-800" />
+
+        <div className="flex items-center gap-1.5">
+          <span className="text-xs font-medium text-slate-400 dark:text-slate-500">
+            输出
+          </span>
+          <div className="flex flex-wrap items-center gap-1 rounded-xl bg-slate-100/90 p-0.5 dark:bg-slate-800/90">
+            {QUICK_FORMATS.map((fmt) => {
+              const active = options.outputFormat === fmt.value
+              return (
+                <button
+                  key={fmt.value}
+                  type="button"
+                  onClick={() => updateOptions({ outputFormat: fmt.value })}
+                  className={`cursor-pointer rounded-lg px-2.5 py-1 text-xs font-semibold transition ${
+                    active
+                      ? 'bg-white text-emerald-700 shadow-2xs dark:bg-slate-700 dark:text-emerald-300'
+                      : 'text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200'
+                  }`}
+                >
+                  {fmt.label}
+                </button>
+              )
+            })}
+          </div>
+        </div>
+      </div>
+
+      {/* 主拖拽上传区 */}
       <div
         onClick={triggerSelect}
         onDragEnter={handleDragEnter}
@@ -144,10 +213,10 @@ export function Dropzone({ variant, onFilesAdded }: DropzoneProps) {
             triggerSelect()
           }
         }}
-        className={`group relative flex w-full cursor-pointer flex-col items-center justify-center rounded-3xl border-2 border-dashed px-6 py-14 text-center transition-all duration-200 sm:py-18 ${
+        className={`group relative flex w-full cursor-pointer flex-col items-center justify-center rounded-3xl border-2 border-dashed px-6 py-11 text-center transition-all duration-200 sm:py-14 ${
           isDragging
             ? 'scale-[1.01] border-emerald-500 bg-emerald-50/90 shadow-xl shadow-emerald-500/10 dark:bg-emerald-950/40'
-            : 'border-slate-300/90 bg-white shadow-sm hover:border-emerald-500/80 hover:bg-emerald-50/30 hover:shadow-md dark:border-slate-700/90 dark:bg-slate-900/80 dark:hover:border-emerald-500/70 dark:hover:bg-emerald-950/20'
+            : 'border-slate-300/90 bg-white shadow-sm hover:border-emerald-500/80 hover:bg-emerald-50/25 hover:shadow-md dark:border-slate-700/90 dark:bg-slate-900/80 dark:hover:border-emerald-500/70 dark:hover:bg-emerald-950/20'
         }`}
       >
         <input
@@ -160,32 +229,38 @@ export function Dropzone({ variant, onFilesAdded }: DropzoneProps) {
         />
 
         <div
-          className={`mb-5 flex h-16 w-16 items-center justify-center rounded-2xl transition-transform duration-200 ${
+          className={`mb-4 flex h-14 w-14 items-center justify-center rounded-2xl transition-transform duration-200 ${
             isDragging
               ? 'scale-110 bg-emerald-600 text-white shadow-lg shadow-emerald-600/30'
               : 'bg-emerald-50 text-emerald-600 group-hover:scale-105 group-hover:bg-emerald-600 group-hover:text-white dark:bg-emerald-950/80 dark:text-emerald-400 dark:group-hover:bg-emerald-500 dark:group-hover:text-slate-950'
           }`}
         >
-          <Upload className="h-7 w-7" />
+          <Upload className="h-6 w-6" />
         </div>
 
-        <p className="text-base font-semibold text-slate-900 sm:text-lg dark:text-white">
-          {isDragging ? '松开鼠标，立即开始本地瘦身' : '拖拽图片或文件夹到这里，或点击选择'}
+        <p className="text-base font-bold text-slate-900 sm:text-lg dark:text-white">
+          {isDragging ? '松开鼠标，立即开始本地瘦身' : '拖拽图片或整个文件夹到这里'}
         </p>
 
-        <p className="mt-2 text-xs text-slate-500 sm:text-sm dark:text-slate-400">
-          支持一次多选批量处理，也可以随时按{' '}
-          <kbd className="rounded-md border border-slate-200 bg-slate-100 px-1.5 py-0.5 font-mono text-xs text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
-            Ctrl + V
-          </kbd>{' '}
-          粘贴剪贴板图片
-        </p>
+        <div className="mt-4 flex flex-wrap items-center justify-center gap-3">
+          <span className="inline-flex items-center gap-2 rounded-xl bg-emerald-600 px-5 py-2.5 text-sm font-semibold text-white shadow-sm shadow-emerald-600/20 transition group-hover:bg-emerald-700 dark:bg-emerald-500 dark:text-slate-950 dark:group-hover:bg-emerald-400">
+            <FolderUp className="h-4 w-4" />
+            选择本地图片
+          </span>
+          <span className="text-xs text-slate-500 sm:text-sm dark:text-slate-400">
+            或直接按{' '}
+            <kbd className="rounded-md border border-slate-200 bg-slate-100 px-1.5 py-0.5 font-mono text-xs text-slate-700 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
+              Ctrl + V
+            </kbd>{' '}
+            粘贴截图
+          </span>
+        </div>
 
-        <div className="mt-6 flex flex-wrap items-center justify-center gap-2">
+        <div className="mt-5 flex flex-wrap items-center justify-center gap-1.5">
           {SUPPORTED_FORMATS.map((fmt) => (
             <span
               key={fmt}
-              className="rounded-lg border border-slate-200/80 bg-slate-50 px-2.5 py-1 text-xs font-semibold tracking-wide text-slate-600 dark:border-slate-700/80 dark:bg-slate-800/80 dark:text-slate-300"
+              className="rounded-md border border-slate-200/80 bg-slate-50 px-2 py-0.5 text-[11px] font-semibold tracking-wide text-slate-500 dark:border-slate-700/80 dark:bg-slate-800/80 dark:text-slate-400"
             >
               {fmt}
             </span>
@@ -194,45 +269,45 @@ export function Dropzone({ variant, onFilesAdded }: DropzoneProps) {
       </div>
 
       {/* 底部 3 个亮点卡片 */}
-      <div className="mt-10 grid w-full grid-cols-1 gap-4 sm:grid-cols-3">
-        <div className="flex items-start gap-3 rounded-2xl border border-slate-200/70 bg-white/80 p-4 dark:border-slate-800/80 dark:bg-slate-900/60">
-          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-emerald-600 dark:bg-emerald-950/70 dark:text-emerald-400">
-            <Cpu className="h-4.5 w-4.5" />
+      <div className="mt-6 grid w-full grid-cols-1 gap-3.5 sm:grid-cols-3">
+        <div className="flex items-start gap-3 rounded-2xl border border-slate-200/70 bg-white/80 p-3.5 dark:border-slate-800/80 dark:bg-slate-900/60">
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-emerald-600 dark:bg-emerald-950/70 dark:text-emerald-400">
+            <Cpu className="h-4 w-4" />
           </div>
           <div>
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+            <h3 className="text-xs font-bold text-slate-900 sm:text-sm dark:text-white">
               多线程本地算力
             </h3>
-            <p className="mt-1 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-              独立 Web Worker 池并发处理，几十张大图同时压缩也不卡界面。
+            <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+              Web Worker 并发处理，批量大图也不卡顿。
             </p>
           </div>
         </div>
 
-        <div className="flex items-start gap-3 rounded-2xl border border-slate-200/70 bg-white/80 p-4 dark:border-slate-800/80 dark:bg-slate-900/60">
-          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-sky-50 text-sky-600 dark:bg-sky-950/70 dark:text-sky-400">
-            <SplitSquareHorizontal className="h-4.5 w-4.5" />
+        <div className="flex items-start gap-3 rounded-2xl border border-slate-200/70 bg-white/80 p-3.5 dark:border-slate-800/80 dark:bg-slate-900/60">
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-sky-50 text-sky-600 dark:bg-sky-950/70 dark:text-sky-400">
+            <SplitSquareHorizontal className="h-4 w-4" />
           </div>
           <div>
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
+            <h3 className="text-xs font-bold text-slate-900 sm:text-sm dark:text-white">
               前后画质拉杆对比
             </h3>
-            <p className="mt-1 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-              点击任意结果支持放大至 200% 分屏核对细节，满意再导出。
+            <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+              放大至 200% 核对细节，支持复制直接粘贴。
             </p>
           </div>
         </div>
 
-        <div className="flex items-start gap-3 rounded-2xl border border-slate-200/70 bg-white/80 p-4 dark:border-slate-800/80 dark:bg-slate-900/60">
-          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-violet-50 text-violet-600 dark:bg-violet-950/70 dark:text-violet-400">
-            <Archive className="h-4.5 w-4.5" />
+        <div className="flex items-start gap-3 rounded-2xl border border-slate-200/70 bg-white/80 p-3.5 dark:border-slate-800/80 dark:bg-slate-900/60">
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-violet-50 text-violet-600 dark:bg-violet-950/70 dark:text-violet-400">
+            <Archive className="h-4 w-4" />
           </div>
           <div>
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-white">
-              智能防变大 & 一键打包
+            <h3 className="text-xs font-bold text-slate-900 sm:text-sm dark:text-white">
+              智能防变大 & 秒打 ZIP
             </h3>
-            <p className="mt-1 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-              压缩后未缩小自动保留原图，全部完成支持单下或秒打 ZIP 包。
+            <p className="mt-0.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+              体积反增自动留原图，多图一键打包导出。
             </p>
           </div>
         </div>

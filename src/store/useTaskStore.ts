@@ -15,10 +15,18 @@ export interface NoticeMessage {
   text: string
 }
 
+/** 列表图片数量 <= 该阈值时，调整参数后自动防抖重压，免去手动二次确认 */
+export const AUTO_RECOMPRESS_LIMIT = 20
+
+interface UpdateOptionsMeta {
+  /** 是否延迟防抖再触发自动重压（滑块/输入框场景用 true，按钮点击用 false） */
+  debounce?: boolean
+}
+
 interface TaskStoreState {
   tasks: ImageTask[]
   options: CompressionOptions
-  /** 全局参数是否在已有任务之后被修改过 */
+  /** 仅在列表超过自动重压阈值时标记为待手动应用 */
   optionsDirty: boolean
   /** 下载文件名是否追加 .minit 后缀 */
   appendFilenameSuffix: boolean
@@ -28,15 +36,19 @@ interface TaskStoreState {
 
   // Actions
   addFiles: (files: File[]) => void
-  updateOptions: (patch: Partial<CompressionOptions>) => void
+  updateOptions: (
+    patch: Partial<CompressionOptions>,
+    meta?: UpdateOptionsMeta
+  ) => void
   applyPreset: (preset: Exclude<PresetKey, 'custom'>) => void
   setAppendFilenameSuffix: (val: boolean) => void
   recompressTask: (taskId: string, overrideOptions?: CompressionOptions) => void
-  recompressAll: () => void
+  recompressAll: (silent?: boolean) => void
   cancelTask: (taskId: string) => void
   removeTask: (taskId: string) => void
   clearTasks: () => void
   openCompare: (taskId: string) => void
+  stepCompare: (delta: -1 | 1) => void
   closeCompare: () => void
   showNotice: (tone: NoticeMessage['tone'], text: string) => void
   clearNotice: () => void
@@ -45,6 +57,7 @@ interface TaskStoreState {
 const activeControllers = new Map<string, AbortController>()
 let taskCounter = 0
 let noticeTimer: number | null = null
+let autoRecompressTimer: number | null = null
 
 function createTaskId(): string {
   taskCounter += 1
@@ -61,8 +74,14 @@ function revokeTaskUrls(task: ImageTask, includeOriginal = true) {
 }
 
 export const useTaskStore = create<TaskStoreState>((set, get) => {
+  const clearAutoTimer = () => {
+    if (autoRecompressTimer !== null) {
+      window.clearTimeout(autoRecompressTimer)
+      autoRecompressTimer = null
+    }
+  }
+
   const runCompression = (taskId: string, file: File, options: CompressionOptions) => {
-    // 若该任务已有运行中的压缩流程，先中断旧任务
     const prevController = activeControllers.get(taskId)
     if (prevController) {
       prevController.abort()
@@ -169,6 +188,27 @@ export const useTaskStore = create<TaskStoreState>((set, get) => {
       })
   }
 
+  const scheduleRecompressAfterOptionChange = (debounce: boolean) => {
+    clearAutoTimer()
+    const { tasks } = get()
+    if (tasks.length === 0) return
+
+    if (tasks.length > AUTO_RECOMPRESS_LIMIT) {
+      set({ optionsDirty: true })
+      return
+    }
+
+    set({ optionsDirty: false })
+    if (debounce) {
+      autoRecompressTimer = window.setTimeout(() => {
+        autoRecompressTimer = null
+        get().recompressAll(true)
+      }, 320)
+    } else {
+      get().recompressAll(true)
+    }
+  }
+
   return {
     tasks: [],
     options: { ...DEFAULT_COMPRESSION_OPTIONS },
@@ -228,13 +268,12 @@ export const useTaskStore = create<TaskStoreState>((set, get) => {
       }
     },
 
-    updateOptions: (patch) => {
+    updateOptions: (patch, meta) => {
       set((state) => {
         const nextOptions: CompressionOptions = {
           ...state.options,
           ...patch,
         }
-        // 手动改 quality 时自动切换 preset 为 custom
         if (patch.quality !== undefined && patch.preset === undefined) {
           const matchedPreset = (
             Object.keys(PRESET_CONFIGS) as Array<Exclude<PresetKey, 'custom'>>
@@ -243,9 +282,10 @@ export const useTaskStore = create<TaskStoreState>((set, get) => {
         }
         return {
           options: nextOptions,
-          optionsDirty: state.tasks.length > 0,
         }
       })
+
+      scheduleRecompressAfterOptionChange(Boolean(meta?.debounce))
     },
 
     applyPreset: (preset) => {
@@ -256,8 +296,8 @@ export const useTaskStore = create<TaskStoreState>((set, get) => {
           preset,
           quality,
         },
-        optionsDirty: state.tasks.length > 0,
       }))
+      scheduleRecompressAfterOptionChange(false)
     },
 
     setAppendFilenameSuffix: (val) => {
@@ -271,14 +311,17 @@ export const useTaskStore = create<TaskStoreState>((set, get) => {
       runCompression(task.id, task.file, opts)
     },
 
-    recompressAll: () => {
+    recompressAll: (silent = false) => {
+      clearAutoTimer()
       const { tasks, options } = get()
       if (tasks.length === 0) return
       set({ optionsDirty: false })
       for (const task of tasks) {
         runCompression(task.id, task.file, { ...options })
       }
-      get().showNotice('info', `正在以新参数重新压缩 ${tasks.length} 张图片`)
+      if (!silent) {
+        get().showNotice('info', `正在以当前参数重新压缩 ${tasks.length} 张图片`)
+      }
     },
 
     cancelTask: (taskId) => {
@@ -308,6 +351,7 @@ export const useTaskStore = create<TaskStoreState>((set, get) => {
     },
 
     clearTasks: () => {
+      clearAutoTimer()
       for (const controller of activeControllers.values()) {
         controller.abort()
       }
@@ -326,6 +370,18 @@ export const useTaskStore = create<TaskStoreState>((set, get) => {
     },
 
     openCompare: (taskId) => set({ compareTaskId: taskId }),
+
+    stepCompare: (delta) => {
+      const { tasks, compareTaskId } = get()
+      if (!compareTaskId) return
+      const comparable = tasks.filter((t) => t.status === 'done' || t.id === compareTaskId)
+      if (comparable.length <= 1) return
+      const idx = comparable.findIndex((t) => t.id === compareTaskId)
+      if (idx < 0) return
+      const nextIdx = (idx + delta + comparable.length) % comparable.length
+      set({ compareTaskId: comparable[nextIdx].id })
+    },
+
     closeCompare: () => set({ compareTaskId: null }),
 
     showNotice: (tone, text) => {
@@ -336,7 +392,7 @@ export const useTaskStore = create<TaskStoreState>((set, get) => {
       set({ notice: { id, tone, text } })
       noticeTimer = window.setTimeout(() => {
         set((state) => (state.notice?.id === id ? { notice: null } : state))
-      }, 4000)
+      }, 3600)
     },
 
     clearNotice: () => {

@@ -81,3 +81,11 @@ input[type="range"].minit-range::-moz-range-thumb {
   border: 2.5px solid #ffffff;
   box-shadow: 0 1px 4px rgba(15, 23, 42, 0.25);
 }
+
+/* 彻底禁用浏览器原生图片拖放幽灵与文本选区 */
+.no-native-drag {
+  -webkit-user-drag: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}

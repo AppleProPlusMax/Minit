@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   ArrowLeftRight,
   Check,
@@ -36,29 +36,127 @@ export function CompareModal() {
   const currentIndex = comparableTasks.findIndex((t) => t.id === compareTaskId)
   const hasMultiple = comparableTasks.length > 1
 
-  const [split, setSplit] = useState(50)
   const [zoom, setZoom] = useState<ZoomMode>('fit')
   const [localQuality, setLocalQuality] = useState(76)
   const [copied, setCopied] = useState(false)
-  const stageRef = useRef<HTMLDivElement>(null)
-  const draggingRef = useRef(false)
-  const qualityDebounceRef = useRef<number | null>(null)
 
-  useEffect(() => {
-    if (task) {
-      setLocalQuality(task.appliedOptions.quality)
-      setSplit(50)
-      setZoom('fit')
-      setCopied(false)
+  // 纯 Ref 驱动的高帧率拖拽状态（拖拽过程中零 React 重渲染）
+  const stageRef = useRef<HTMLDivElement>(null)
+  const clipWrapperRef = useRef<HTMLDivElement>(null)
+  const originalImgRef = useRef<HTMLImageElement>(null)
+  const dividerTrackRef = useRef<HTMLDivElement>(null)
+  const dividerHandleRef = useRef<HTMLDivElement>(null)
+
+  const splitRatioRef = useRef(0.5)
+  const stageWidthRef = useRef(0)
+  const dragRectRef = useRef<{ left: number; width: number } | null>(null)
+  const draggingRef = useRef(false)
+  const pendingClientXRef = useRef<number | null>(null)
+  const rafIdRef = useRef<number | null>(null)
+  const qualityDebounceRef = useRef<number | null>(null)
+  const cleanupWindowListenersRef = useRef<(() => void) | null>(null)
+
+  /**
+   * 纯 GPU 合成层更新分屏位置（零 Layout、零 Paint、零 React setState）
+   * 通过外层容器左移 -(W - x)px + 内层原图反向右移 +(W - x)px，
+   * 保证原图像素 0 误差静止对齐，同时全走 GPU translate3d 合成器。
+   */
+  const applySplitToDom = useCallback((ratio: number, widthOverride?: number) => {
+    const clamped = Math.max(0.01, Math.min(0.99, ratio))
+    splitRatioRef.current = clamped
+
+    const clipEl = clipWrapperRef.current
+    const origEl = originalImgRef.current
+    const dividerEl = dividerTrackRef.current
+    if (!clipEl || !origEl || !dividerEl) return
+
+    const width = widthOverride ?? stageWidthRef.current
+    if (width > 0) {
+      const x = Math.round(width * clamped)
+      const shift = Math.round(width) - x
+      clipEl.style.transform = `translate3d(${-shift}px, 0, 0)`
+      origEl.style.transform = `translate3d(${shift}px, 0, 0)`
+      dividerEl.style.transform = `translate3d(${x}px, 0, 0)`
+    } else {
+      const pct = clamped * 100
+      const invPct = 100 - pct
+      clipEl.style.transform = `translate3d(${-invPct}%, 0, 0)`
+      origEl.style.transform = `translate3d(${invPct}%, 0, 0)`
+      dividerEl.style.transform = `translate3d(${pct}%, 0, 0)`
     }
+  }, [])
+
+  const syncStageDimensions = useCallback(() => {
+    const el = stageRef.current
+    if (!el) return
+    const width = el.clientWidth
+    stageWidthRef.current = width
+    applySplitToDom(splitRatioRef.current, width)
+  }, [applySplitToDom])
+
+  const stopDragging = useCallback(() => {
+    draggingRef.current = false
+    if (rafIdRef.current !== null) {
+      window.cancelAnimationFrame(rafIdRef.current)
+      rafIdRef.current = null
+    }
+    if (pendingClientXRef.current !== null && dragRectRef.current) {
+      const rect = dragRectRef.current
+      if (rect.width > 0) {
+        applySplitToDom(
+          (pendingClientXRef.current - rect.left) / rect.width,
+          rect.width
+        )
+      }
+    }
+    pendingClientXRef.current = null
+    dragRectRef.current = null
+
+    if (dividerHandleRef.current) {
+      dividerHandleRef.current.dataset.dragging = 'false'
+    }
+    document.body.style.cursor = ''
+    document.body.style.userSelect = ''
+
+    if (cleanupWindowListenersRef.current) {
+      cleanupWindowListenersRef.current()
+      cleanupWindowListenersRef.current = null
+    }
+  }, [applySplitToDom])
+
+  // 切换图片时同步重置分屏到正中（useLayoutEffect 确保首帧即居中不闪烁）
+  useLayoutEffect(() => {
+    if (!task) return
+    splitRatioRef.current = 0.5
+    setLocalQuality(task.appliedOptions.quality)
+    setZoom('fit')
+    setCopied(false)
+
     return () => {
+      stopDragging()
       if (qualityDebounceRef.current !== null) {
         window.clearTimeout(qualityDebounceRef.current)
         qualityDebounceRef.current = null
       }
     }
-  }, [compareTaskId])
+  }, [compareTaskId, stopDragging])
 
+  // 监听对比容器尺寸变化（窗口缩放、切换 100%/200%、图片加载完成）
+  useLayoutEffect(() => {
+    if (!task) return
+    const el = stageRef.current
+    if (!el) return
+
+    syncStageDimensions()
+
+    const observer = new ResizeObserver(() => {
+      syncStageDimensions()
+    })
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [task?.id, zoom, syncStageDimensions])
+
+  // 键盘快捷键：Esc 关闭，← / → 切换上一张/下一张
   useEffect(() => {
     if (!task) return
     const onKeyDown = (e: KeyboardEvent) => {
@@ -84,29 +182,68 @@ export function CompareModal() {
     ? calcSavingsPercent(result.originalSize, result.compressedSize)
     : 0
 
-  const updateSplitFromClientX = (clientX: number) => {
-    const rect = stageRef.current?.getBoundingClientRect()
-    if (!rect || rect.width <= 0) return
-    const percent = ((clientX - rect.left) / rect.width) * 100
-    setSplit(Math.max(2, Math.min(98, percent)))
+  const flushPendingDrag = () => {
+    rafIdRef.current = null
+    const clientX = pendingClientXRef.current
+    const rect = dragRectRef.current
+    if (clientX === null || !rect || rect.width <= 0) return
+    applySplitToDom((clientX - rect.left) / rect.width, rect.width)
+  }
+
+  const startDragging = (clientX: number) => {
+    const el = stageRef.current
+    if (!el) return
+
+    // 仅在按下瞬间读取一次 rect，拖动全程零 Layout Thrashing
+    const rect = el.getBoundingClientRect()
+    if (rect.width <= 0) return
+
+    stopDragging()
+    draggingRef.current = true
+    stageWidthRef.current = rect.width
+    dragRectRef.current = { left: rect.left, width: rect.width }
+
+    if (dividerHandleRef.current) {
+      dividerHandleRef.current.dataset.dragging = 'true'
+    }
+    document.body.style.cursor = 'ew-resize'
+    document.body.style.userSelect = 'none'
+
+    // 立即跳转到点击处
+    applySplitToDom((clientX - rect.left) / rect.width, rect.width)
+
+    const onMove = (ev: PointerEvent) => {
+      if (!draggingRef.current) return
+      ev.preventDefault()
+      pendingClientXRef.current = ev.clientX
+      if (rafIdRef.current === null) {
+        rafIdRef.current = window.requestAnimationFrame(flushPendingDrag)
+      }
+    }
+
+    const onUp = () => {
+      stopDragging()
+    }
+
+    window.addEventListener('pointermove', onMove, { passive: false })
+    window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointercancel', onUp)
+    window.addEventListener('blur', onUp)
+
+    cleanupWindowListenersRef.current = () => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+      window.removeEventListener('pointercancel', onUp)
+      window.removeEventListener('blur', onUp)
+    }
   }
 
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    draggingRef.current = true
-    e.currentTarget.setPointerCapture(e.pointerId)
-    updateSplitFromClientX(e.clientX)
-  }
-
-  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!draggingRef.current) return
-    updateSplitFromClientX(e.clientX)
-  }
-
-  const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    draggingRef.current = false
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId)
-    }
+    if (e.button !== 0 && e.pointerType === 'mouse') return
+    // 阻断浏览器原生图片拖拽/文本选区，防止整图被拖走导致摇杆不动
+    e.preventDefault()
+    e.stopPropagation()
+    startDragging(e.clientX)
   }
 
   const handleQualityChange = (nextQuality: number) => {
@@ -155,7 +292,7 @@ export function CompareModal() {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 p-3 backdrop-blur-sm sm:p-6"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-3 sm:p-6"
       onClick={closeCompare}
       role="dialog"
       aria-modal="true"
@@ -199,7 +336,7 @@ export function CompareModal() {
                 {task.name}
               </h3>
               <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                拖动中线对比细节
+                在图片上左右拖动对比细节
                 {result && result.width > 0
                   ? ` · ${result.width}×${result.height}`
                   : ''}
@@ -244,66 +381,86 @@ export function CompareModal() {
         </div>
 
         {/* 对比画布区 */}
-        <div className="checkerboard relative flex-1 overflow-auto p-4 sm:p-6">
+        <div
+          className="checkerboard no-native-drag relative flex-1 overflow-auto p-4 sm:p-6"
+          onDragStart={(e) => e.preventDefault()}
+        >
           <div className="flex min-h-[300px] items-center justify-center sm:min-h-[420px]">
             <div
               ref={stageRef}
               onPointerDown={handlePointerDown}
-              onPointerMove={handlePointerMove}
-              onPointerUp={handlePointerUp}
+              onMouseDown={(e) => e.preventDefault()}
+              onDragStart={(e) => e.preventDefault()}
               style={zoomedStyle}
-              className={`relative select-none overflow-hidden rounded-xl shadow-lg ring-1 ring-slate-900/10 cursor-ew-resize dark:ring-white/10 ${
+              className={`no-native-drag relative touch-none overflow-hidden rounded-xl shadow-lg ring-1 ring-slate-900/10 cursor-ew-resize dark:ring-white/10 ${
                 zoom === 'fit' ? 'inline-block max-w-full' : 'shrink-0'
               }`}
             >
-              {/* 底层：压缩后图片 */}
+              {/* 底层：压缩后图片（彻底禁用指针和原生拖拽，避免整图被拖走） */}
               <img
                 src={task.compressedUrl || task.originalUrl}
                 alt="压缩后效果"
                 draggable={false}
-                className={
-                  zoom === 'fit'
-                    ? 'block max-h-[58vh] max-w-full object-contain'
-                    : 'block h-full w-full object-contain'
-                }
+                decoding="async"
+                onLoad={syncStageDimensions}
+                onDragStart={(e) => e.preventDefault()}
+                className={`no-native-drag pointer-events-none block object-contain ${
+                  zoom === 'fit' ? 'max-h-[58vh] max-w-full' : 'h-full w-full'
+                }`}
               />
 
-              {/* 顶层裁切：原图 */}
-              <img
-                src={task.originalUrl}
-                alt="原始图片"
-                draggable={false}
-                style={{ clipPath: `inset(0 ${100 - split}% 0 0)` }}
-                className="pointer-events-none absolute inset-0 h-full w-full object-contain"
-              />
+              {/* 顶层纯 GPU 反向平移裁切：原图 */}
+              <div
+                ref={clipWrapperRef}
+                style={{ willChange: 'transform' }}
+                className="no-native-drag pointer-events-none absolute inset-0 overflow-hidden"
+              >
+                <img
+                  ref={originalImgRef}
+                  src={task.originalUrl}
+                  alt="原始图片"
+                  draggable={false}
+                  decoding="async"
+                  onDragStart={(e) => e.preventDefault()}
+                  style={{ willChange: 'transform' }}
+                  className="no-native-drag pointer-events-none block h-full w-full object-contain"
+                />
+              </div>
 
               {/* 左右标签 */}
-              <span className="pointer-events-none absolute left-3 top-3 rounded-lg bg-slate-950/75 px-2.5 py-1 text-[11px] font-semibold text-white backdrop-blur-xs">
+              <span className="pointer-events-none absolute left-3 top-3 rounded-lg bg-slate-950/80 px-2.5 py-1 text-[11px] font-semibold text-white">
                 原图 · {FORMAT_META[task.sourceFormat].label} ·{' '}
                 {formatBytes(task.originalSize)}
               </span>
 
               {result && (
-                <span className="pointer-events-none absolute right-3 top-3 rounded-lg bg-emerald-600/90 px-2.5 py-1 text-[11px] font-semibold text-white backdrop-blur-xs">
+                <span className="pointer-events-none absolute right-3 top-3 rounded-lg bg-emerald-600/95 px-2.5 py-1 text-[11px] font-semibold text-white">
                   瘦身后 · {FORMAT_META[result.outputFormat].label} ·{' '}
                   {formatBytes(result.compressedSize)}
                   {savings > 0 ? ` (-${savings}%)` : ''}
                 </span>
               )}
 
-              {/* 拉杆中线 */}
+              {/* 拉杆中线（独立 GPU 合成层） */}
               <div
-                style={{ left: `${split}%` }}
-                className="pointer-events-none absolute inset-y-0 -ml-px w-0.5 bg-white shadow-[0_0_8px_rgba(0,0,0,0.6)]"
+                ref={dividerTrackRef}
+                style={{ willChange: 'transform' }}
+                className="pointer-events-none absolute inset-0"
               >
-                <div className="absolute left-1/2 top-1/2 flex h-9 w-9 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border-2 border-white bg-emerald-600 text-white shadow-lg">
-                  <ArrowLeftRight className="h-4 w-4" />
+                <div className="absolute inset-y-0 -left-px w-0.5 bg-white shadow-[0_0_6px_rgba(0,0,0,0.55)]">
+                  <div
+                    ref={dividerHandleRef}
+                    data-dragging="false"
+                    className="absolute left-1/2 top-1/2 flex h-9 w-9 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border-2 border-white bg-emerald-600 text-white shadow-lg transition-transform duration-100 data-[dragging=true]:scale-110 data-[dragging=true]:ring-4 data-[dragging=true]:ring-emerald-400/40"
+                  >
+                    <ArrowLeftRight className="h-4 w-4" />
+                  </div>
                 </div>
               </div>
 
               {/* 重压中遮罩 */}
               {isProcessing && (
-                <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-950/45 text-white backdrop-blur-[2px]">
+                <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-950/50 text-white">
                   <Loader2 className="h-7 w-7 animate-spin text-emerald-400" />
                   <span className="text-xs font-semibold">
                     {task.stage || '正在重新压缩...'} ({task.progress}%)

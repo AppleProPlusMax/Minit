@@ -85,13 +85,10 @@ export function Dropzone({ variant, onFilesAdded }: DropzoneProps) {
   const triggerSelect = () => inputRef.current?.click()
 
   if (variant === 'compact') {
+    // 工作台模式的文件拖放由 App.tsx 的全屏 window 监听器统一接管，此处不拦截冒泡，避免全屏拖拽蒙层卡死
     return (
       <div
         onClick={triggerSelect}
-        onDragEnter={handleDragEnter}
-        onDragOver={handleDragOver}
-        onDragLeave={handleDragLeave}
-        onDrop={handleDrop}
         role="button"
         tabIndex={0}
         onKeyDown={(e) => {
@@ -100,11 +97,7 @@ export function Dropzone({ variant, onFilesAdded }: DropzoneProps) {
             triggerSelect()
           }
         }}
-        className={`group flex cursor-pointer items-center justify-center gap-2.5 rounded-2xl border-2 border-dashed px-4 py-3.5 text-xs sm:text-sm transition-all ${
-          isDragging
-            ? 'border-emerald-500 bg-emerald-50/80 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300'
-            : 'border-slate-200/90 bg-white/70 text-slate-500 hover:border-emerald-400/80 hover:bg-emerald-50/30 hover:text-slate-700 dark:border-slate-800 dark:bg-slate-900/50 dark:text-slate-400 dark:hover:border-emerald-500/60 dark:hover:bg-emerald-950/20 dark:hover:text-slate-200'
-        }`}
+        className="group flex cursor-pointer items-center justify-center gap-2.5 rounded-2xl border-2 border-dashed border-slate-200/90 bg-white/70 px-4 py-3.5 text-xs text-slate-500 transition-all hover:border-emerald-400/80 hover:bg-emerald-50/30 hover:text-slate-700 sm:text-sm dark:border-slate-800 dark:bg-slate-900/50 dark:text-slate-400 dark:hover:border-emerald-500/60 dark:hover:bg-emerald-950/20 dark:hover:text-slate-200"
       >
         <input
           ref={inputRef}
@@ -167,6 +160,11 @@ export function Dropzone({ variant, onFilesAdded }: DropzoneProps) {
                 </button>
               )
             })}
+            {options.preset === 'custom' && (
+              <span className="rounded-lg bg-white px-2.5 py-1 font-mono text-xs font-semibold text-emerald-700 shadow-2xs dark:bg-slate-700 dark:text-emerald-300">
+                自定义 {options.quality}%
+              </span>
+            )}
           </div>
         </div>
 

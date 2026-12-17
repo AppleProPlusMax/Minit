@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   AlertCircle,
   ArrowRight,
@@ -32,8 +32,18 @@ function TaskRow({ task }: { task: ImageTask }) {
 
   const [copied, setCopied] = useState(false)
   const [downloaded, setDownloaded] = useState(false)
+  const copyTimerRef = useRef<number | null>(null)
+  const downloadTimerRef = useRef<number | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
+      if (downloadTimerRef.current !== null) window.clearTimeout(downloadTimerRef.current)
+    }
+  }, [])
 
   const result = task.result
+  const deltaBytes = result ? result.originalSize - result.compressedSize : 0
   const savings = result
     ? calcSavingsPercent(result.originalSize, result.compressedSize)
     : 0
@@ -58,7 +68,11 @@ function TaskRow({ task }: { task: ImageTask }) {
           ? '已复制精简后的 SVG 代码'
           : '已复制图片到剪贴板，可直接 Ctrl+V 粘贴'
       )
-      window.setTimeout(() => setCopied(false), 1800)
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null
+        setCopied(false)
+      }, 1800)
     } catch (err) {
       showNotice(
         'warning',
@@ -70,7 +84,11 @@ function TaskRow({ task }: { task: ImageTask }) {
   const handleDownload = () => {
     downloadSingleTask(task, appendSuffix)
     setDownloaded(true)
-    window.setTimeout(() => setDownloaded(false), 1500)
+    if (downloadTimerRef.current !== null) window.clearTimeout(downloadTimerRef.current)
+    downloadTimerRef.current = window.setTimeout(() => {
+      downloadTimerRef.current = null
+      setDownloaded(false)
+    }, 1500)
   }
 
   return (
@@ -165,13 +183,17 @@ function TaskRow({ task }: { task: ImageTask }) {
                     <CheckCircle2 className="h-3 w-3" />
                     已是最优
                   </span>
-                ) : savings > 0 ? (
+                ) : deltaBytes > 0 ? (
                   <span className="inline-flex items-center rounded-full bg-emerald-100/90 px-2 py-0.5 text-[11px] font-bold text-emerald-700 dark:bg-emerald-950/80 dark:text-emerald-300">
-                    -{savings}%
+                    {savings > 0 ? `-${savings}%` : '-<1%'}
+                  </span>
+                ) : deltaBytes < 0 ? (
+                  <span className="inline-flex items-center rounded-full bg-amber-100/80 px-2 py-0.5 text-[11px] font-semibold text-amber-700 dark:bg-amber-950/70 dark:text-amber-300">
+                    {Math.abs(savings) > 0 ? `+${Math.abs(savings)}%` : '+<1%'}
                   </span>
                 ) : (
-                  <span className="inline-flex items-center rounded-full bg-amber-100/80 px-2 py-0.5 text-[11px] font-semibold text-amber-700 dark:bg-amber-950/70 dark:text-amber-300">
-                    +{Math.abs(savings)}%
+                  <span className="inline-flex items-center rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
+                    0%
                   </span>
                 )}
 
@@ -181,7 +203,7 @@ function TaskRow({ task }: { task: ImageTask }) {
               </div>
 
               {/* 体积瘦身直观对比条 */}
-              {!result.keptOriginal && savings > 0 && (
+              {!result.keptOriginal && deltaBytes > 0 && (
                 <div
                   title={`压缩后体积约为原图的 ${remainingPercent}%`}
                   className="h-1 w-full max-w-[220px] overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800"

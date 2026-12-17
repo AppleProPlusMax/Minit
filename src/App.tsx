@@ -14,8 +14,12 @@ import {
 
 function getInitialTheme(): 'light' | 'dark' {
   if (typeof window === 'undefined') return 'light'
-  const saved = window.localStorage.getItem('minit-theme')
-  if (saved === 'light' || saved === 'dark') return saved
+  try {
+    const saved = window.localStorage.getItem('minit-theme')
+    if (saved === 'light' || saved === 'dark') return saved
+  } catch {
+    // 隐私模式或受限环境可能禁止访问 localStorage
+  }
   return 'light'
 }
 
@@ -39,7 +43,11 @@ export function App() {
     } else {
       root.classList.remove('dark')
     }
-    window.localStorage.setItem('minit-theme', theme)
+    try {
+      window.localStorage.setItem('minit-theme', theme)
+    } catch {
+      // 忽略存储权限异常
+    }
   }, [theme])
 
   // 全局 Ctrl+V 粘贴图片支持
@@ -64,38 +72,40 @@ export function App() {
     return () => window.removeEventListener('paste', handlePaste)
   }, [addFiles])
 
-  // 工作台模式下支持全屏任意区域拖入新文件
+  // 全局文件拖拽保护与工作台全屏拖入支持（防止浏览器直接打开拖入的图片，同时避免蒙层卡死）
   useEffect(() => {
-    if (!hasTasks) {
-      setGlobalDragging(false)
+    const resetDragging = () => {
       dragCounterRef.current = 0
-      return
+      setGlobalDragging(false)
     }
 
     const onDragEnter = (e: DragEvent) => {
       if (!e.dataTransfer?.types.includes('Files')) return
       e.preventDefault()
+      if (!hasTasks) return
       dragCounterRef.current += 1
       setGlobalDragging(true)
     }
     const onDragOver = (e: DragEvent) => {
       if (!e.dataTransfer?.types.includes('Files')) return
       e.preventDefault()
+      if (e.dataTransfer) {
+        e.dataTransfer.dropEffect = 'copy'
+      }
     }
     const onDragLeave = (e: DragEvent) => {
       if (!e.dataTransfer?.types.includes('Files')) return
       e.preventDefault()
+      if (!hasTasks) return
       dragCounterRef.current -= 1
       if (dragCounterRef.current <= 0) {
-        dragCounterRef.current = 0
-        setGlobalDragging(false)
+        resetDragging()
       }
     }
     const onDrop = async (e: DragEvent) => {
       if (!e.dataTransfer?.types.includes('Files')) return
       e.preventDefault()
-      dragCounterRef.current = 0
-      setGlobalDragging(false)
+      resetDragging()
       const files = await extractFilesFromDataTransfer(e.dataTransfer)
       if (files.length > 0) addFiles(files)
     }
@@ -104,11 +114,15 @@ export function App() {
     window.addEventListener('dragover', onDragOver)
     window.addEventListener('dragleave', onDragLeave)
     window.addEventListener('drop', onDrop)
+    window.addEventListener('dragend', resetDragging)
+    window.addEventListener('blur', resetDragging)
     return () => {
       window.removeEventListener('dragenter', onDragEnter)
       window.removeEventListener('dragover', onDragOver)
       window.removeEventListener('dragleave', onDragLeave)
       window.removeEventListener('drop', onDrop)
+      window.removeEventListener('dragend', resetDragging)
+      window.removeEventListener('blur', resetDragging)
     }
   }, [hasTasks, addFiles])
 

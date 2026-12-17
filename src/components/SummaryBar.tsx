@@ -1,5 +1,6 @@
 import { useRef, useState } from 'react'
 import {
+  AlertCircle,
   Archive,
   ArrowRight,
   Download,
@@ -28,13 +29,16 @@ export function SummaryBar() {
   const activeCount = tasks.filter(
     (t) => t.status === 'queued' || t.status === 'processing'
   ).length
+  const failedOrCancelledCount = tasks.filter(
+    (t) => t.status === 'error' || t.status === 'cancelled'
+  ).length
 
   const totalOriginal = doneTasks.reduce((sum, t) => sum + t.originalSize, 0)
   const totalCompressed = doneTasks.reduce(
     (sum, t) => sum + (t.result?.compressedSize ?? t.originalSize),
     0
   )
-  const savedBytes = Math.max(0, totalOriginal - totalCompressed)
+  const deltaBytes = totalOriginal - totalCompressed
   const savedPercent = calcSavingsPercent(totalOriginal, totalCompressed)
 
   const handleBatchDownload = async () => {
@@ -75,13 +79,24 @@ export function SummaryBar() {
         {doneTasks.length > 0 ? (
           <>
             <div className="flex flex-wrap items-center gap-2">
-              {savedBytes > 0 ? (
+              {deltaBytes > 0 ? (
                 <>
                   <span className="text-base font-extrabold tracking-tight text-slate-900 sm:text-lg dark:text-white">
-                    已瘦身 {formatBytes(savedBytes)}
+                    已瘦身 {formatBytes(deltaBytes)}
                   </span>
                   <span className="inline-flex items-center rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-bold text-emerald-700 dark:bg-emerald-950/80 dark:text-emerald-300">
-                    -{savedPercent}%
+                    {savedPercent > 0 ? `-${savedPercent}%` : '-<1%'}
+                  </span>
+                </>
+              ) : deltaBytes < 0 ? (
+                <>
+                  <span className="text-base font-bold tracking-tight text-slate-900 sm:text-lg dark:text-white">
+                    体积增加 {formatBytes(Math.abs(deltaBytes))}
+                  </span>
+                  <span className="inline-flex items-center rounded-full bg-amber-100 px-2.5 py-0.5 text-xs font-bold text-amber-700 dark:bg-amber-950/80 dark:text-amber-300">
+                    {Math.abs(savedPercent) > 0
+                      ? `+${Math.abs(savedPercent)}%`
+                      : '+<1%'}
                   </span>
                 </>
               ) : (
@@ -111,10 +126,15 @@ export function SummaryBar() {
               </span>
             </div>
           </>
-        ) : (
+        ) : activeCount > 0 ? (
           <div className="flex items-center gap-2 text-sm font-medium text-slate-600 dark:text-slate-300">
             <Loader2 className="h-4 w-4 animate-spin text-emerald-500" />
-            <span>正在本地并发瘦身 {tasks.length} 张图片...</span>
+            <span>正在本地并发瘦身 {activeCount} 张图片...</span>
+          </div>
+        ) : (
+          <div className="flex flex-wrap items-center gap-2 text-sm font-medium text-rose-600 dark:text-rose-400">
+            <AlertCircle className="h-4 w-4 shrink-0" />
+            <span>{failedOrCancelledCount} 张图片未完成压缩，可检查文件或点击重试</span>
           </div>
         )}
       </div>
@@ -129,6 +149,17 @@ export function SummaryBar() {
           <Plus className="h-3.5 w-3.5" />
           添加
         </button>
+
+        {!optionsDirty && doneTasks.length === 0 && activeCount === 0 && tasks.length > 0 && (
+          <button
+            type="button"
+            onClick={() => recompressAll()}
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 transition hover:border-slate-300 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-200 dark:hover:bg-slate-800"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            全部重试
+          </button>
+        )}
 
         {optionsDirty && (
           <button

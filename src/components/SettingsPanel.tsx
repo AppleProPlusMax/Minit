@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import {
   ChevronDown,
   RefreshCw,
@@ -41,6 +41,21 @@ export function SettingsPanel() {
   const [advancedOpen, setAdvancedOpen] = useState(false)
   // 移动端默认收起整个参数面板，避免把图片列表挤出首屏
   const [mobileExpanded, setMobileExpanded] = useState(false)
+  // 本地输入框草稿，防止输入中间态（例如 "1" / "8"）误将图片压成极小尺寸
+  const [widthDraft, setWidthDraft] = useState(() =>
+    options.maxWidth ? String(options.maxWidth) : ''
+  )
+  const [heightDraft, setHeightDraft] = useState(() =>
+    options.maxHeight ? String(options.maxHeight) : ''
+  )
+
+  useEffect(() => {
+    setWidthDraft(options.maxWidth ? String(options.maxWidth) : '')
+  }, [options.maxWidth])
+
+  useEffect(() => {
+    setHeightDraft(options.maxHeight ? String(options.maxHeight) : '')
+  }, [options.maxHeight])
 
   const autoApplyEnabled = taskCount <= AUTO_RECOMPRESS_LIMIT
 
@@ -48,14 +63,46 @@ export function SettingsPanel() {
     field: 'maxWidth' | 'maxHeight',
     raw: string
   ) => {
-    const trimmed = raw.trim()
-    if (!trimmed) {
+    // 仅允许纯数字输入
+    const digitsOnly = raw.replace(/[^\d]/g, '')
+    if (field === 'maxWidth') {
+      setWidthDraft(digitsOnly)
+    } else {
+      setHeightDraft(digitsOnly)
+    }
+
+    if (!digitsOnly) {
       updateOptions({ [field]: null }, { debounce: true })
       return
     }
-    const parsed = parseInt(trimmed, 10)
-    if (!Number.isNaN(parsed) && parsed > 0) {
+    const parsed = parseInt(digitsOnly, 10)
+    // 最小有效边长 16px，避免键入 "1" -> "12" -> "1280" 途中误压成 1px
+    if (!Number.isNaN(parsed) && parsed >= 16) {
       updateOptions({ [field]: Math.min(16384, parsed) }, { debounce: true })
+    }
+  }
+
+  const handleNumberBlur = (field: 'maxWidth' | 'maxHeight') => {
+    const draft = field === 'maxWidth' ? widthDraft : heightDraft
+    if (!draft) {
+      if (options[field] !== null) {
+        updateOptions({ [field]: null })
+      }
+      return
+    }
+    const parsed = parseInt(draft, 10)
+    if (Number.isNaN(parsed) || parsed < 16) {
+      // 小于 16 的非法输入在失焦时回退到当前生效值
+      const fallback = options[field] ? String(options[field]) : ''
+      if (field === 'maxWidth') setWidthDraft(fallback)
+      else setHeightDraft(fallback)
+      return
+    }
+    const clamped = Math.min(16384, parsed)
+    if (field === 'maxWidth') setWidthDraft(String(clamped))
+    else setHeightDraft(String(clamped))
+    if (options[field] !== clamped) {
+      updateOptions({ [field]: clamped })
     }
   }
 
@@ -274,14 +321,14 @@ export function SettingsPanel() {
                   <div className="grid grid-cols-2 gap-2">
                     <div className="relative">
                       <input
-                        type="number"
-                        min={16}
-                        max={16384}
+                        type="text"
+                        inputMode="numeric"
                         placeholder="最大宽度"
-                        value={options.maxWidth ?? ''}
+                        value={widthDraft}
                         onChange={(e) =>
                           handleNumberInput('maxWidth', e.target.value)
                         }
+                        onBlur={() => handleNumberBlur('maxWidth')}
                         className="w-full rounded-xl border border-slate-200 bg-slate-50/70 py-1.5 pl-2.5 pr-7 text-xs font-medium text-slate-800 placeholder:text-slate-400 focus:border-emerald-500 focus:bg-white focus:outline-none dark:border-slate-700/80 dark:bg-slate-800/60 dark:text-slate-100 dark:focus:border-emerald-500 dark:focus:bg-slate-900"
                       />
                       <span className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-[10px] text-slate-400">
@@ -291,14 +338,14 @@ export function SettingsPanel() {
 
                     <div className="relative">
                       <input
-                        type="number"
-                        min={16}
-                        max={16384}
+                        type="text"
+                        inputMode="numeric"
                         placeholder="最大高度"
-                        value={options.maxHeight ?? ''}
+                        value={heightDraft}
                         onChange={(e) =>
                           handleNumberInput('maxHeight', e.target.value)
                         }
+                        onBlur={() => handleNumberBlur('maxHeight')}
                         className="w-full rounded-xl border border-slate-200 bg-slate-50/70 py-1.5 pl-2.5 pr-7 text-xs font-medium text-slate-800 placeholder:text-slate-400 focus:border-emerald-500 focus:bg-white focus:outline-none dark:border-slate-700/80 dark:bg-slate-800/60 dark:text-slate-100 dark:focus:border-emerald-500 dark:focus:bg-slate-900"
                       />
                       <span className="pointer-events-none absolute right-2 top-1/2 -translate-y-1/2 text-[10px] text-slate-400">

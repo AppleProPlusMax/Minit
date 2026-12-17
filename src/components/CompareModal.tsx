@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
+  AlertCircle,
   ArrowLeftRight,
   Check,
   ChevronLeft,
@@ -7,6 +8,7 @@ import {
   Copy,
   Download,
   Loader2,
+  RotateCcw,
   X,
   ZoomIn,
 } from 'lucide-react'
@@ -39,6 +41,10 @@ export function CompareModal() {
   const [zoom, setZoom] = useState<ZoomMode>('fit')
   const [localQuality, setLocalQuality] = useState(76)
   const [copied, setCopied] = useState(false)
+  const [naturalSize, setNaturalSize] = useState<{ w: number; h: number }>({
+    w: 0,
+    h: 0,
+  })
 
   // 纯 Ref 驱动的高帧率拖拽状态（拖拽过程中零 React 重渲染）
   const stageRef = useRef<HTMLDivElement>(null)
@@ -54,6 +60,7 @@ export function CompareModal() {
   const pendingClientXRef = useRef<number | null>(null)
   const rafIdRef = useRef<number | null>(null)
   const qualityDebounceRef = useRef<number | null>(null)
+  const copyTimerRef = useRef<number | null>(null)
   const cleanupWindowListenersRef = useRef<(() => void) | null>(null)
 
   /**
@@ -131,12 +138,17 @@ export function CompareModal() {
     setLocalQuality(task.appliedOptions.quality)
     setZoom('fit')
     setCopied(false)
+    setNaturalSize({ w: 0, h: 0 })
 
     return () => {
       stopDragging()
       if (qualityDebounceRef.current !== null) {
         window.clearTimeout(qualityDebounceRef.current)
         qualityDebounceRef.current = null
+      }
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current)
+        copyTimerRef.current = null
       }
     }
   }, [compareTaskId, stopDragging])
@@ -271,7 +283,11 @@ export function CompareModal() {
           ? '已复制精简后的 SVG 代码'
           : '已复制图片到剪贴板，可直接 Ctrl+V 粘贴'
       )
-      window.setTimeout(() => setCopied(false), 1800)
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null
+        setCopied(false)
+      }, 1800)
     } catch (err) {
       showNotice(
         'warning',
@@ -280,8 +296,9 @@ export function CompareModal() {
     }
   }
 
-  const displayW = result?.width || 0
-  const displayH = result?.height || 0
+  const displayW = result?.width || naturalSize.w
+  const displayH = result?.height || naturalSize.h
+  const deltaBytes = result ? result.originalSize - result.compressedSize : 0
   const zoomedStyle: React.CSSProperties | undefined =
     zoom !== 'fit' && displayW > 0 && displayH > 0
       ? {
@@ -402,7 +419,13 @@ export function CompareModal() {
                 alt="压缩后效果"
                 draggable={false}
                 decoding="async"
-                onLoad={syncStageDimensions}
+                onLoad={(e) => {
+                  const img = e.currentTarget
+                  if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+                    setNaturalSize({ w: img.naturalWidth, h: img.naturalHeight })
+                  }
+                  syncStageDimensions()
+                }}
                 onDragStart={(e) => e.preventDefault()}
                 className={`no-native-drag pointer-events-none block object-contain ${
                   zoom === 'fit' ? 'max-h-[58vh] max-w-full' : 'h-full w-full'
@@ -437,7 +460,11 @@ export function CompareModal() {
                 <span className="pointer-events-none absolute right-3 top-3 rounded-lg bg-emerald-600/95 px-2.5 py-1 text-[11px] font-semibold text-white">
                   瘦身后 · {FORMAT_META[result.outputFormat].label} ·{' '}
                   {formatBytes(result.compressedSize)}
-                  {savings > 0 ? ` (-${savings}%)` : ''}
+                  {deltaBytes > 0
+                    ? ` (${savings > 0 ? `-${savings}%` : '-<1%'})`
+                    : deltaBytes < 0
+                      ? ` (+${Math.abs(savings) > 0 ? `${Math.abs(savings)}%` : '<1%'})`
+                      : ''}
                 </span>
               )}
 
@@ -460,11 +487,32 @@ export function CompareModal() {
 
               {/* 重压中遮罩 */}
               {isProcessing && (
-                <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-950/50 text-white">
+                <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 bg-slate-950/50 text-white">
                   <Loader2 className="h-7 w-7 animate-spin text-emerald-400" />
                   <span className="text-xs font-semibold">
                     {task.stage || '正在重新压缩...'} ({task.progress}%)
                   </span>
+                </div>
+              )}
+
+              {/* 单图重压失败遮罩 */}
+              {task.status === 'error' && (
+                <div
+                  onPointerDown={(e) => e.stopPropagation()}
+                  className="absolute inset-0 flex flex-col items-center justify-center gap-2.5 bg-slate-950/70 px-4 text-center text-white"
+                >
+                  <AlertCircle className="h-7 w-7 text-rose-400" />
+                  <span className="text-xs font-medium text-rose-100">
+                    {task.error || '重新压缩失败'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => recompressTask(task.id, task.appliedOptions)}
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-white/15 px-3 py-1.5 text-xs font-semibold text-white transition hover:bg-white/25"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    重试
+                  </button>
                 </div>
               )}
             </div>

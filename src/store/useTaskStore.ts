@@ -250,11 +250,24 @@ export const useTaskStore = create<TaskStoreState>((set, get) => {
       }
 
       if (accepted.length > 0) {
+        // 如果之前有挂起的参数防抖重压定时器，先清掉并对旧任务立刻重压，避免打断刚加入的新任务
+        const hadPendingAutoRecompress = autoRecompressTimer !== null
+        const prevTasks = hadPendingAutoRecompress ? get().tasks : []
+        if (hadPendingAutoRecompress) {
+          clearAutoTimer()
+        }
+
         set((state) => ({
           tasks: [...accepted, ...state.tasks],
         }))
+
         for (const task of accepted) {
           runCompression(task.id, task.file, { ...currentOptions })
+        }
+        if (hadPendingAutoRecompress && prevTasks.length > 0) {
+          for (const oldTask of prevTasks) {
+            runCompression(oldTask.id, oldTask.file, { ...currentOptions })
+          }
         }
       }
 

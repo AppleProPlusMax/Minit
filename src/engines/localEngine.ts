@@ -21,6 +21,7 @@ interface QueuedJob {
 interface WorkerSlot {
   worker: Worker
   busy: boolean
+  postedToWorker: boolean
   activeJob: QueuedJob | null
 }
 
@@ -83,6 +84,7 @@ export class LocalWorkerEngine implements CompressionEngine {
     const slot: WorkerSlot = {
       worker,
       busy: false,
+      postedToWorker: false,
       activeJob: null,
     }
 
@@ -99,6 +101,7 @@ export class LocalWorkerEngine implements CompressionEngine {
       this.cleanupJobListener(job)
       slot.activeJob = null
       slot.busy = false
+      slot.postedToWorker = false
 
       if (data.type === 'done') {
         const blob = new Blob([data.buffer], { type: data.mimeType })
@@ -161,6 +164,7 @@ export class LocalWorkerEngine implements CompressionEngine {
 
   private async runJobOnSlot(slot: WorkerSlot, job: QueuedJob) {
     slot.busy = true
+    slot.postedToWorker = false
     slot.activeJob = job
 
     try {
@@ -185,12 +189,14 @@ export class LocalWorkerEngine implements CompressionEngine {
         options: job.options,
       }
 
+      slot.postedToWorker = true
       slot.worker.postMessage(payload, [fileBuffer])
     } catch (err) {
       if (slot.activeJob === job) {
         this.cleanupJobListener(job)
         slot.activeJob = null
         slot.busy = false
+        slot.postedToWorker = false
         job.reject(err instanceof Error ? err : new Error('读取文件失败'))
         this.dispatch()
       }
@@ -209,7 +215,14 @@ export class LocalWorkerEngine implements CompressionEngine {
     const activeSlot = this.slots.find((s) => s.activeJob === job)
     if (activeSlot) {
       this.cleanupJobListener(job)
-      this.terminateAndRemoveSlot(activeSlot)
+      if (activeSlot.postedToWorker) {
+        // 已派发到 Worker 计算中，需终止该 Worker 以立刻释放 CPU
+        this.terminateAndRemoveSlot(activeSlot)
+      } else {
+        // 尚在主线程读取 arrayBuffer 阶段，复用 Worker 避免重复加载 WASM
+        activeSlot.activeJob = null
+        activeSlot.busy = false
+      }
       job.reject(new DOMException('任务已取消', 'AbortError'))
       this.dispatch()
     }
@@ -219,6 +232,7 @@ export class LocalWorkerEngine implements CompressionEngine {
     slot.worker.terminate()
     slot.activeJob = null
     slot.busy = false
+    slot.postedToWorker = false
     const idx = this.slots.indexOf(slot)
     if (idx >= 0) {
       this.slots.splice(idx, 1)

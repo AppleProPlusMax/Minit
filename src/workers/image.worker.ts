@@ -185,12 +185,22 @@ async function encodeImageData(
 
   if (targetFormat === 'avif') {
     const { encode } = await import('@jsquash/avif')
+    if (clampedQ >= 100) {
+      // 无损 AVIF 需显式对齐内部参数以避免编码器告警
+      return encode(imageData, {
+        lossless: true,
+        quality: 100,
+        qualityAlpha: -1,
+        subsample: 3,
+        speed: 6,
+      })
+    }
     // AVIF 在 50-85 区间已有极高画质，speed: 6 兼顾编码速度与体积
     const avifQuality = Math.min(95, Math.max(18, Math.round(clampedQ * 0.86)))
     return encode(imageData, {
       quality: avifQuality,
       speed: 6,
-      lossless: clampedQ >= 100,
+      lossless: false,
     })
   }
 
@@ -236,6 +246,9 @@ async function processSvg(
 
   const decoder = new TextDecoder('utf-8')
   const rawSvg = decoder.decode(fileBuffer)
+  if (!rawSvg.trim() || !/<svg[\s>]/i.test(rawSvg)) {
+    throw new Error('无效的 SVG 文件，未找到有效的 <svg> 根节点')
+  }
 
   // 提取基础宽高信息用于展示
   let width = 0
@@ -256,14 +269,20 @@ async function processSvg(
   const { optimize } = await import('svgo/browser')
   const floatPrecision = options.quality >= 85 ? 3 : options.quality >= 65 ? 2 : 1
 
-  const result = optimize(rawSvg, {
-    multipass: true,
-    floatPrecision,
-    plugins: ['preset-default'],
-  })
+  let optimizedData: string
+  try {
+    const result = optimize(rawSvg, {
+      multipass: true,
+      floatPrecision,
+      plugins: ['preset-default'],
+    })
+    optimizedData = result.data
+  } catch {
+    throw new Error('SVG 语法解析失败，请检查文件是否损坏')
+  }
 
   const encoder = new TextEncoder()
-  const optimizedBytes = encoder.encode(result.data)
+  const optimizedBytes = encoder.encode(optimizedData)
   let finalBuffer: ArrayBuffer = optimizedBytes.buffer.slice(
     optimizedBytes.byteOffset,
     optimizedBytes.byteOffset + optimizedBytes.byteLength
@@ -307,6 +326,10 @@ async function handleTask(req: WorkerRequest) {
   const { taskId, fileBuffer, sourceFormat, mimeType, options } = req
 
   try {
+    if (fileBuffer.byteLength === 0) {
+      throw new Error('文件为空（0 B），无法压缩')
+    }
+
     if (sourceFormat === 'svg') {
       await processSvg(req, startTime)
       return

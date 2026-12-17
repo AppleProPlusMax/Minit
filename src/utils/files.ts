@@ -1,3 +1,14 @@
+const MIME_TO_EXT: Record<string, string> = {
+  'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+  'image/avif': 'avif',
+  'image/svg+xml': 'svg',
+}
+
+let clipboardSeq = 0
+
 /**
  * 从拖拽的 DataTransfer 中提取文件（支持递归读取拖入的文件夹）
  */
@@ -68,11 +79,19 @@ export function extractImagesFromClipboard(clipboardData: DataTransfer | null): 
     if (item.kind === 'file') {
       const file = item.getAsFile()
       if (file) {
-        // 剪贴板截图常命名为 image.png，附带时间戳便于批量区分
-        if (!file.name || file.name === 'image.png') {
-          const ext = file.type.split('/')[1]?.replace('jpeg', 'jpg') || 'png'
+        const lowerName = (file.name || '').toLowerCase()
+        const isGenericClipboardName =
+          !lowerName || lowerName === 'image.png' || lowerName === 'image.jpg' || lowerName === 'image.jpeg'
+
+        if (isGenericClipboardName) {
+          clipboardSeq += 1
+          const ext = MIME_TO_EXT[file.type.toLowerCase()] || 'png'
           const stamp = new Date().toISOString().replace(/[-:T.Z]/g, '').slice(0, 14)
-          files.push(new File([file], `clipboard-${stamp}.${ext}`, { type: file.type }))
+          files.push(
+            new File([file], `clipboard-${stamp}-${clipboardSeq}.${ext}`, {
+              type: file.type,
+            })
+          )
         } else {
           files.push(file)
         }

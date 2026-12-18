@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
   Archive,
@@ -12,6 +12,7 @@ import {
 import { useTaskStore } from '../store/useTaskStore'
 import { downloadSingleTask, downloadTasksAsZip } from '../utils/download'
 import { calcSavingsPercent, formatBytes } from '../utils/format'
+import { throttle } from '../utils/timing'
 
 export function SummaryBar() {
   const tasks = useTaskStore((s) => s.tasks)
@@ -24,6 +25,36 @@ export function SummaryBar() {
 
   const inputRef = useRef<HTMLInputElement>(null)
   const [zipping, setZipping] = useState(false)
+
+  // 批量重压与单张导出按钮防连击节流
+  const throttledRecompressAll = useMemo(
+    () =>
+      throttle(() => recompressAll(), 450, {
+        leading: true,
+        trailing: false,
+      }),
+    [recompressAll]
+  )
+
+  const throttledSingleDownload = useMemo(
+    () =>
+      throttle(
+        (targetTask: (typeof tasks)[number], suffix: boolean) => {
+          downloadSingleTask(targetTask, suffix)
+          showNotice('success', '已开始下载瘦身后的图片')
+        },
+        600,
+        { leading: true, trailing: false }
+      ),
+    [showNotice]
+  )
+
+  useEffect(() => {
+    return () => {
+      throttledRecompressAll.cancel()
+      throttledSingleDownload.cancel()
+    }
+  }, [throttledRecompressAll, throttledSingleDownload])
 
   const doneTasks = tasks.filter((t) => t.status === 'done' && t.result)
   const activeCount = tasks.filter(
@@ -44,8 +75,7 @@ export function SummaryBar() {
   const handleBatchDownload = async () => {
     if (doneTasks.length === 0 || zipping) return
     if (doneTasks.length === 1) {
-      downloadSingleTask(doneTasks[0], appendSuffix)
-      showNotice('success', '已开始下载瘦身后的图片')
+      throttledSingleDownload(doneTasks[0], appendSuffix)
       return
     }
     try {
@@ -153,7 +183,7 @@ export function SummaryBar() {
         {!optionsDirty && doneTasks.length === 0 && activeCount === 0 && tasks.length > 0 && (
           <button
             type="button"
-            onClick={() => recompressAll()}
+            onClick={() => throttledRecompressAll()}
             className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700 transition hover:border-slate-300 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-200 dark:hover:bg-slate-800"
           >
             <RefreshCw className="h-3.5 w-3.5" />
@@ -164,7 +194,7 @@ export function SummaryBar() {
         {optionsDirty && (
           <button
             type="button"
-            onClick={() => recompressAll()}
+            onClick={() => throttledRecompressAll()}
             className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-xs font-semibold text-amber-800 shadow-xs transition hover:bg-amber-100 dark:border-amber-700/70 dark:bg-amber-950/60 dark:text-amber-300 dark:hover:bg-amber-950"
           >
             <RefreshCw className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />

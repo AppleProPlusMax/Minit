@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
   ArrowRight,
@@ -23,6 +23,7 @@ import {
   formatBytes,
   formatDuration,
 } from '../utils/format'
+import { throttle } from '../utils/timing'
 
 const TaskRow = memo(function TaskRow({ task }: { task: ImageTask }) {
   const appendSuffix = useTaskStore((s) => s.appendFilenameSuffix)
@@ -35,10 +36,41 @@ const TaskRow = memo(function TaskRow({ task }: { task: ImageTask }) {
   const [copied, setCopied] = useState(false)
   const [downloaded, setDownloaded] = useState(false)
   const [thumbBroken, setThumbBroken] = useState(false)
+  const copyingRef = useRef(false)
   const copyTimerRef = useRef<number | null>(null)
   const downloadTimerRef = useRef<number | null>(null)
 
   const thumbSrc = task.thumbnailUrl || task.compressedUrl || task.originalUrl
+
+  // 高频按钮首触发节流（点下立即响应，防手抖连点触发多次下载/复制/重试）
+  const throttledDownload = useMemo(
+    () =>
+      throttle(
+        (targetTask: ImageTask, suffix: boolean) => {
+          downloadSingleTask(targetTask, suffix)
+          setDownloaded(true)
+          if (downloadTimerRef.current !== null) {
+            window.clearTimeout(downloadTimerRef.current)
+          }
+          downloadTimerRef.current = window.setTimeout(() => {
+            downloadTimerRef.current = null
+            setDownloaded(false)
+          }, 1500)
+        },
+        600,
+        { leading: true, trailing: false }
+      ),
+    []
+  )
+
+  const throttledRetry = useMemo(
+    () =>
+      throttle((taskId: string) => recompressTask(taskId), 400, {
+        leading: true,
+        trailing: false,
+      }),
+    [recompressTask]
+  )
 
   useEffect(() => {
     setThumbBroken(false)
@@ -46,10 +78,12 @@ const TaskRow = memo(function TaskRow({ task }: { task: ImageTask }) {
 
   useEffect(() => {
     return () => {
+      throttledDownload.cancel()
+      throttledRetry.cancel()
       if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current)
       if (downloadTimerRef.current !== null) window.clearTimeout(downloadTimerRef.current)
     }
-  }, [])
+  }, [throttledDownload, throttledRetry])
 
   const result = task.result
   const deltaBytes = result ? result.originalSize - result.compressedSize : 0
@@ -68,6 +102,8 @@ const TaskRow = memo(function TaskRow({ task }: { task: ImageTask }) {
   const isActive = task.status === 'queued' || task.status === 'processing'
 
   const handleCopy = async () => {
+    if (copyingRef.current) return
+    copyingRef.current = true
     try {
       const kind = await copyTaskResultToClipboard(task)
       setCopied(true)
@@ -87,17 +123,13 @@ const TaskRow = memo(function TaskRow({ task }: { task: ImageTask }) {
         'warning',
         err instanceof Error ? err.message : '复制失败，请直接下载图片'
       )
+    } finally {
+      copyingRef.current = false
     }
   }
 
   const handleDownload = () => {
-    downloadSingleTask(task, appendSuffix)
-    setDownloaded(true)
-    if (downloadTimerRef.current !== null) window.clearTimeout(downloadTimerRef.current)
-    downloadTimerRef.current = window.setTimeout(() => {
-      downloadTimerRef.current = null
-      setDownloaded(false)
-    }, 1500)
+    throttledDownload(task, appendSuffix)
   }
 
   return (
@@ -315,7 +347,7 @@ const TaskRow = memo(function TaskRow({ task }: { task: ImageTask }) {
         {(task.status === 'error' || task.status === 'cancelled') && (
           <button
             type="button"
-            onClick={() => recompressTask(task.id)}
+            onClick={() => throttledRetry(task.id)}
             className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-slate-200 px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
           >
             <RotateCcw className="h-3.5 w-3.5" />

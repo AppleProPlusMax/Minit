@@ -11,6 +11,7 @@ import {
   extractFilesFromDataTransfer,
   extractImagesFromClipboard,
 } from './utils/files'
+import { throttle } from './utils/timing'
 
 function getInitialTheme(): 'light' | 'dark' {
   if (typeof window === 'undefined') return 'light'
@@ -50,8 +51,14 @@ export function App() {
     }
   }, [theme])
 
-  // 全局 Ctrl+V 粘贴图片支持
+  // 全局 Ctrl+V 粘贴图片支持（400ms 首触发节流，防止按住 Ctrl+V 稍久误粘贴多份重复截图）
   useEffect(() => {
+    const throttledPasteAdd = throttle(
+      (files: File[]) => addFiles(files),
+      400,
+      { leading: true, trailing: false }
+    )
+
     const handlePaste = (e: ClipboardEvent) => {
       const target = e.target as HTMLElement | null
       if (
@@ -65,11 +72,14 @@ export function App() {
       const files = extractImagesFromClipboard(e.clipboardData)
       if (files.length > 0) {
         e.preventDefault()
-        addFiles(files)
+        throttledPasteAdd(files)
       }
     }
     window.addEventListener('paste', handlePaste)
-    return () => window.removeEventListener('paste', handlePaste)
+    return () => {
+      window.removeEventListener('paste', handlePaste)
+      throttledPasteAdd.cancel()
+    }
   }, [addFiles])
 
   // 全局文件拖拽保护与工作台全屏拖入支持（防止浏览器直接打开拖入的图片，同时避免蒙层卡死）

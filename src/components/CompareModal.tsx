@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertCircle,
   ArrowLeftRight,
@@ -17,6 +17,7 @@ import { useTaskStore } from '../store/useTaskStore'
 import { copyTaskResultToClipboard } from '../utils/clipboard'
 import { downloadSingleTask } from '../utils/download'
 import { calcSavingsPercent, formatBytes } from '../utils/format'
+import { debounce, rafThrottle, throttle } from '../utils/timing'
 
 type ZoomMode = 'fit' | 1 | 2
 
@@ -63,9 +64,7 @@ function CompareModalContent({ compareTaskId }: { compareTaskId: string }) {
   const stageWidthRef = useRef(0)
   const dragRectRef = useRef<{ left: number; width: number } | null>(null)
   const draggingRef = useRef(false)
-  const pendingClientXRef = useRef<number | null>(null)
-  const rafIdRef = useRef<number | null>(null)
-  const qualityDebounceRef = useRef<number | null>(null)
+  const copyingRef = useRef(false)
   const copyTimerRef = useRef<number | null>(null)
   const cleanupWindowListenersRef = useRef<(() => void) | null>(null)
 
@@ -107,22 +106,69 @@ function CompareModalContent({ compareTaskId }: { compareTaskId: string }) {
     applySplitToDom(splitRatioRef.current, width)
   }, [applySplitToDom])
 
+  // 帧节流拖拽更新（每帧至多一次 GPU transform 写入）
+  const rafApplyDrag = useMemo(
+    () =>
+      rafThrottle((clientX: number) => {
+        const rect = dragRectRef.current
+        if (!rect || rect.width <= 0) return
+        applySplitToDom((clientX - rect.left) / rect.width, rect.width)
+      }),
+    [applySplitToDom]
+  )
+
+  // 帧节流容器尺寸同步（窗口拖拽缩放时不产生布局抖动）
+  const rafSyncStage = useMemo(
+    () => rafThrottle(() => syncStageDimensions()),
+    [syncStageDimensions]
+  )
+
+  // 单图画质防抖（320ms，拖动滑块停手后触发重压）
+  const debouncedSingleRecompress = useMemo(
+    () =>
+      debounce((targetTaskId: string, nextQuality: number) => {
+        const latestTask = useTaskStore
+          .getState()
+          .tasks.find((t) => t.id === targetTaskId)
+        if (!latestTask) return
+        recompressTask(targetTaskId, {
+          ...latestTask.appliedOptions,
+          preset: 'custom',
+          quality: nextQuality,
+        })
+      }, 320),
+    [recompressTask]
+  )
+
+  // 左右翻页节流（140ms 首触发：单按零延迟、长按方向键匀速翻页不闪屏）
+  const throttledStepCompare = useMemo(
+    () =>
+      throttle((delta: -1 | 1) => stepCompare(delta), 140, {
+        leading: true,
+        trailing: false,
+      }),
+    [stepCompare]
+  )
+
+  // 单张下载节流（600ms 首触发，防止误连点弹出多个重复下载）
+  const throttledDownload = useMemo(
+    () =>
+      throttle(
+        (targetId: string, suffix: boolean) => {
+          const latestTask = useTaskStore
+            .getState()
+            .tasks.find((t) => t.id === targetId)
+          if (latestTask) downloadSingleTask(latestTask, suffix)
+        },
+        600,
+        { leading: true, trailing: false }
+      ),
+    []
+  )
+
   const stopDragging = useCallback(() => {
     draggingRef.current = false
-    if (rafIdRef.current !== null) {
-      window.cancelAnimationFrame(rafIdRef.current)
-      rafIdRef.current = null
-    }
-    if (pendingClientXRef.current !== null && dragRectRef.current) {
-      const rect = dragRectRef.current
-      if (rect.width > 0) {
-        applySplitToDom(
-          (pendingClientXRef.current - rect.left) / rect.width,
-          rect.width
-        )
-      }
-    }
-    pendingClientXRef.current = null
+    rafApplyDrag.flush()
     dragRectRef.current = null
 
     if (dividerHandleRef.current) {
@@ -135,9 +181,9 @@ function CompareModalContent({ compareTaskId }: { compareTaskId: string }) {
       cleanupWindowListenersRef.current()
       cleanupWindowListenersRef.current = null
     }
-  }, [applySplitToDom])
+  }, [rafApplyDrag])
 
-  // 切换图片时同步重置分屏到正中（useLayoutEffect 确保首帧即居中不闪烁）
+  // 切换图片或卸载时重置状态并清理所有防抖/节流控制器
   useLayoutEffect(() => {
     if (!task) return
     splitRatioRef.current = 0.5
@@ -148,16 +194,25 @@ function CompareModalContent({ compareTaskId }: { compareTaskId: string }) {
 
     return () => {
       stopDragging()
-      if (qualityDebounceRef.current !== null) {
-        window.clearTimeout(qualityDebounceRef.current)
-        qualityDebounceRef.current = null
-      }
+      rafApplyDrag.cancel()
+      rafSyncStage.cancel()
+      debouncedSingleRecompress.cancel()
+      throttledStepCompare.cancel()
+      throttledDownload.cancel()
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current)
         copyTimerRef.current = null
       }
     }
-  }, [compareTaskId, stopDragging])
+  }, [
+    compareTaskId,
+    stopDragging,
+    rafApplyDrag,
+    rafSyncStage,
+    debouncedSingleRecompress,
+    throttledStepCompare,
+    throttledDownload,
+  ])
 
   // 监听对比容器尺寸变化（窗口缩放、切换 100%/200%、图片加载完成）
   useLayoutEffect(() => {
@@ -168,13 +223,16 @@ function CompareModalContent({ compareTaskId }: { compareTaskId: string }) {
     syncStageDimensions()
 
     const observer = new ResizeObserver(() => {
-      syncStageDimensions()
+      rafSyncStage()
     })
     observer.observe(el)
-    return () => observer.disconnect()
-  }, [task?.id, zoom, syncStageDimensions])
+    return () => {
+      observer.disconnect()
+      rafSyncStage.cancel()
+    }
+  }, [task?.id, zoom, syncStageDimensions, rafSyncStage])
 
-  // 键盘快捷键：Esc 关闭，← / → 切换上一张/下一张
+  // 键盘快捷键：Esc 关闭，← / → 节流切换上一张/下一张
   useEffect(() => {
     if (!task) return
     const onKeyDown = (e: KeyboardEvent) => {
@@ -182,15 +240,15 @@ function CompareModalContent({ compareTaskId }: { compareTaskId: string }) {
         closeCompare()
       } else if (e.key === 'ArrowLeft' && hasMultiple) {
         e.preventDefault()
-        stepCompare(-1)
+        throttledStepCompare(-1)
       } else if (e.key === 'ArrowRight' && hasMultiple) {
         e.preventDefault()
-        stepCompare(1)
+        throttledStepCompare(1)
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [task, hasMultiple, closeCompare, stepCompare])
+  }, [task, hasMultiple, closeCompare, throttledStepCompare])
 
   if (!task) return null
 
@@ -199,14 +257,6 @@ function CompareModalContent({ compareTaskId }: { compareTaskId: string }) {
   const savings = result
     ? calcSavingsPercent(result.originalSize, result.compressedSize)
     : 0
-
-  const flushPendingDrag = () => {
-    rafIdRef.current = null
-    const clientX = pendingClientXRef.current
-    const rect = dragRectRef.current
-    if (clientX === null || !rect || rect.width <= 0) return
-    applySplitToDom((clientX - rect.left) / rect.width, rect.width)
-  }
 
   const startDragging = (clientX: number) => {
     const el = stageRef.current
@@ -233,10 +283,7 @@ function CompareModalContent({ compareTaskId }: { compareTaskId: string }) {
     const onMove = (ev: PointerEvent) => {
       if (!draggingRef.current) return
       ev.preventDefault()
-      pendingClientXRef.current = ev.clientX
-      if (rafIdRef.current === null) {
-        rafIdRef.current = window.requestAnimationFrame(flushPendingDrag)
-      }
+      rafApplyDrag(ev.clientX)
     }
 
     const onUp = () => {
@@ -266,26 +313,12 @@ function CompareModalContent({ compareTaskId }: { compareTaskId: string }) {
 
   const handleQualityChange = (nextQuality: number) => {
     setLocalQuality(nextQuality)
-    if (qualityDebounceRef.current !== null) {
-      window.clearTimeout(qualityDebounceRef.current)
-    }
-    const targetTaskId = task.id
-    qualityDebounceRef.current = window.setTimeout(() => {
-      qualityDebounceRef.current = null
-      // 从 store 读取最新 task.appliedOptions，避免 300ms 防抖闭包使用过期配置
-      const latestTask = useTaskStore
-        .getState()
-        .tasks.find((t) => t.id === targetTaskId)
-      if (!latestTask) return
-      recompressTask(targetTaskId, {
-        ...latestTask.appliedOptions,
-        preset: 'custom',
-        quality: nextQuality,
-      })
-    }, 300)
+    debouncedSingleRecompress(task.id, nextQuality)
   }
 
   const handleCopy = async () => {
+    if (copyingRef.current) return
+    copyingRef.current = true
     try {
       const kind = await copyTaskResultToClipboard(task)
       setCopied(true)
@@ -305,6 +338,8 @@ function CompareModalContent({ compareTaskId }: { compareTaskId: string }) {
         'warning',
         err instanceof Error ? err.message : '复制失败，请直接下载图片'
       )
+    } finally {
+      copyingRef.current = false
     }
   }
 
@@ -338,7 +373,7 @@ function CompareModalContent({ compareTaskId }: { compareTaskId: string }) {
               <div className="flex items-center gap-1 rounded-xl border border-slate-200 bg-slate-50 p-0.5 dark:border-slate-700 dark:bg-slate-800">
                 <button
                   type="button"
-                  onClick={() => stepCompare(-1)}
+                  onClick={() => throttledStepCompare(-1)}
                   aria-label="上一张"
                   title="上一张 (←)"
                   className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-slate-600 transition hover:bg-white hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-700 dark:hover:text-white"
@@ -350,7 +385,7 @@ function CompareModalContent({ compareTaskId }: { compareTaskId: string }) {
                 </span>
                 <button
                   type="button"
-                  onClick={() => stepCompare(1)}
+                  onClick={() => throttledStepCompare(1)}
                   aria-label="下一张"
                   title="下一张 (→)"
                   className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-lg text-slate-600 transition hover:bg-white hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-700 dark:hover:text-white"
@@ -580,7 +615,7 @@ function CompareModalContent({ compareTaskId }: { compareTaskId: string }) {
             <button
               type="button"
               disabled={!result || isProcessing}
-              onClick={() => downloadSingleTask(task, appendSuffix)}
+              onClick={() => throttledDownload(task.id, appendSuffix)}
               className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-bold text-white shadow-xs transition hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-emerald-500 dark:text-slate-950 dark:hover:bg-emerald-400"
             >
               <Download className="h-3.5 w-3.5" />

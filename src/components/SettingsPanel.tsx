@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import {
   ChevronDown,
   RefreshCw,
@@ -11,6 +11,7 @@ import {
   type PresetKey,
 } from '../engines/types'
 import { AUTO_RECOMPRESS_LIMIT, useTaskStore } from '../store/useTaskStore'
+import { throttle } from '../utils/timing'
 
 const FORMAT_OPTIONS: Array<{ value: OutputFormatOption; label: string; hint?: string }> = [
   { value: 'original', label: '原格式' },
@@ -58,6 +59,19 @@ export function SettingsPanel() {
   }, [options.maxHeight])
 
   const autoApplyEnabled = taskCount <= AUTO_RECOMPRESS_LIMIT
+
+  const throttledApplyAll = useMemo(
+    () =>
+      throttle(() => recompressAll(), 450, {
+        leading: true,
+        trailing: false,
+      }),
+    [recompressAll]
+  )
+
+  useEffect(() => {
+    return () => throttledApplyAll.cancel()
+  }, [throttledApplyAll])
 
   const handleNumberInput = (
     field: 'maxWidth' | 'maxHeight',
@@ -486,7 +500,7 @@ export function SettingsPanel() {
           {optionsDirty && (
             <button
               type="button"
-              onClick={() => recompressAll()}
+              onClick={() => throttledApplyAll()}
               className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-xl bg-emerald-600 py-2.5 text-xs font-semibold text-white shadow-sm shadow-emerald-600/20 transition hover:bg-emerald-700 dark:bg-emerald-500 dark:text-slate-950 dark:hover:bg-emerald-400"
             >
               <RefreshCw className="h-3.5 w-3.5" />

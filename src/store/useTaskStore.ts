@@ -8,6 +8,7 @@ import {
   type PresetKey,
 } from '../engines/types'
 import { detectImageFormat } from '../utils/format'
+import { debounce, throttle } from '../utils/timing'
 
 export interface NoticeMessage {
   id: number
@@ -18,8 +19,15 @@ export interface NoticeMessage {
 /** 列表图片数量 <= 该阈值时，调整参数后自动防抖重压，免去手动二次确认 */
 export const AUTO_RECOMPRESS_LIMIT = 20
 
+/** 高频滑块/输入框防抖延迟 */
+const INPUT_DEBOUNCE_MS = 350
+/** 预设/格式/开关连续点选合并防抖延迟（单次无感，连点自动合并为一次重压） */
+const ACTION_DEBOUNCE_MS = 150
+/** 单个任务进度回调最小更新间隔（兼容未来 Phase 2 SSE 流式高频进度） */
+const PROGRESS_THROTTLE_MS = 80
+
 interface UpdateOptionsMeta {
-  /** 是否延迟防抖再触发自动重压（滑块/输入框场景用 true，按钮点击用 false） */
+  /** 是否属于连续高频输入（滑块/数字框走 350ms 防抖；按钮切换走 150ms 合并防抖） */
   debounce?: boolean
 }
 
@@ -54,10 +62,14 @@ interface TaskStoreState {
   clearNotice: () => void
 }
 
-const activeControllers = new Map<string, AbortController>()
+interface ActiveRunEntry {
+  controller: AbortController
+  cancelProgress: () => void
+}
+
+const activeRuns = new Map<string, ActiveRunEntry>()
 let taskCounter = 0
 let noticeTimer: number | null = null
-let autoRecompressTimer: number | null = null
 
 function createTaskId(): string {
   taskCounter += 1
@@ -77,21 +89,55 @@ function revokeTaskUrls(task: ImageTask, includeOriginal = true) {
 }
 
 export const useTaskStore = create<TaskStoreState>((set, get) => {
-  const clearAutoTimer = () => {
-    if (autoRecompressTimer !== null) {
-      window.clearTimeout(autoRecompressTimer)
-      autoRecompressTimer = null
-    }
+  let hasPendingAutoRecompress = false
+
+  const executeAutoRecompress = () => {
+    hasPendingAutoRecompress = false
+    get().recompressAll(true)
+  }
+
+  const debouncedInputRecompress = debounce(executeAutoRecompress, INPUT_DEBOUNCE_MS)
+  const debouncedActionRecompress = debounce(executeAutoRecompress, ACTION_DEBOUNCE_MS)
+
+  const clearAutoDebounce = () => {
+    debouncedInputRecompress.cancel()
+    debouncedActionRecompress.cancel()
+    hasPendingAutoRecompress = false
   }
 
   const runCompression = (taskId: string, file: File, options: CompressionOptions) => {
-    const prevController = activeControllers.get(taskId)
-    if (prevController) {
-      prevController.abort()
+    const prevRun = activeRuns.get(taskId)
+    if (prevRun) {
+      prevRun.cancelProgress()
+      prevRun.controller.abort()
     }
 
     const controller = new AbortController()
-    activeControllers.set(taskId, controller)
+    const throttledProgress = throttle(
+      (progress: number, stage?: string) => {
+        if (activeRuns.get(taskId)?.controller !== controller) return
+        set((state) => ({
+          tasks: state.tasks.map((t) =>
+            t.id === taskId
+              ? {
+                  ...t,
+                  status: 'processing',
+                  progress,
+                  stage,
+                }
+              : t
+          ),
+        }))
+      },
+      PROGRESS_THROTTLE_MS,
+      { leading: true, trailing: true }
+    )
+
+    activeRuns.set(taskId, {
+      controller,
+      cancelProgress: throttledProgress.cancel,
+    })
+
     const executionMode = engineRouter.predictMode(file, options)
 
     set((state) => ({
@@ -120,25 +166,15 @@ export const useTaskStore = create<TaskStoreState>((set, get) => {
         file,
         options,
         (progress, stage) => {
-          if (activeControllers.get(taskId) !== controller) return
-          set((state) => ({
-            tasks: state.tasks.map((t) =>
-              t.id === taskId
-                ? {
-                    ...t,
-                    status: 'processing',
-                    progress,
-                    stage,
-                  }
-                : t
-            ),
-          }))
+          if (activeRuns.get(taskId)?.controller !== controller) return
+          throttledProgress(progress, stage)
         },
         controller.signal
       )
       .then((result) => {
-        if (activeControllers.get(taskId) !== controller) return
-        activeControllers.delete(taskId)
+        if (activeRuns.get(taskId)?.controller !== controller) return
+        throttledProgress.cancel()
+        activeRuns.delete(taskId)
 
         const compressedUrl = URL.createObjectURL(result.blob)
         const thumbnailUrl = result.thumbnailBlob
@@ -172,8 +208,9 @@ export const useTaskStore = create<TaskStoreState>((set, get) => {
         })
       })
       .catch((err: unknown) => {
-        if (activeControllers.get(taskId) !== controller) return
-        activeControllers.delete(taskId)
+        if (activeRuns.get(taskId)?.controller !== controller) return
+        throttledProgress.cancel()
+        activeRuns.delete(taskId)
 
         const isAbort =
           err instanceof DOMException && err.name === 'AbortError'
@@ -198,8 +235,8 @@ export const useTaskStore = create<TaskStoreState>((set, get) => {
       })
   }
 
-  const scheduleRecompressAfterOptionChange = (debounce: boolean) => {
-    clearAutoTimer()
+  const scheduleRecompressAfterOptionChange = (isContinuousInput: boolean) => {
+    clearAutoDebounce()
     const { tasks } = get()
     if (tasks.length === 0) return
 
@@ -209,13 +246,11 @@ export const useTaskStore = create<TaskStoreState>((set, get) => {
     }
 
     set({ optionsDirty: false })
-    if (debounce) {
-      autoRecompressTimer = window.setTimeout(() => {
-        autoRecompressTimer = null
-        get().recompressAll(true)
-      }, 320)
+    hasPendingAutoRecompress = true
+    if (isContinuousInput) {
+      debouncedInputRecompress()
     } else {
-      get().recompressAll(true)
+      debouncedActionRecompress()
     }
   }
 
@@ -260,11 +295,11 @@ export const useTaskStore = create<TaskStoreState>((set, get) => {
       }
 
       if (accepted.length > 0) {
-        // 如果之前有挂起的参数防抖重压定时器，先清掉并对旧任务立刻重压，避免打断刚加入的新任务
-        const hadPendingAutoRecompress = autoRecompressTimer !== null
-        const prevTasks = hadPendingAutoRecompress ? get().tasks : []
-        if (hadPendingAutoRecompress) {
-          clearAutoTimer()
+        // 如果之前有挂起的参数防抖重压，立即清掉并对旧任务执行一次，避免打断刚加入的新任务
+        const hadPendingAuto = hasPendingAutoRecompress
+        const prevTasks = hadPendingAuto ? get().tasks : []
+        if (hadPendingAuto) {
+          clearAutoDebounce()
         }
 
         set((state) => ({
@@ -274,7 +309,7 @@ export const useTaskStore = create<TaskStoreState>((set, get) => {
         for (const task of accepted) {
           runCompression(task.id, task.file, { ...currentOptions })
         }
-        if (hadPendingAutoRecompress && prevTasks.length > 0) {
+        if (hadPendingAuto && prevTasks.length > 0) {
           for (const oldTask of prevTasks) {
             runCompression(oldTask.id, oldTask.file, { ...currentOptions })
           }
@@ -335,7 +370,7 @@ export const useTaskStore = create<TaskStoreState>((set, get) => {
     },
 
     recompressAll: (silent = false) => {
-      clearAutoTimer()
+      clearAutoDebounce()
       const { tasks, options } = get()
       if (tasks.length === 0) return
       set({ optionsDirty: false })
@@ -348,23 +383,28 @@ export const useTaskStore = create<TaskStoreState>((set, get) => {
     },
 
     cancelTask: (taskId) => {
-      const controller = activeControllers.get(taskId)
-      if (controller) {
-        controller.abort()
+      const run = activeRuns.get(taskId)
+      if (run) {
+        run.cancelProgress()
+        run.controller.abort()
       }
     },
 
     removeTask: (taskId) => {
-      const controller = activeControllers.get(taskId)
-      if (controller) {
-        controller.abort()
-        activeControllers.delete(taskId)
+      const run = activeRuns.get(taskId)
+      if (run) {
+        run.cancelProgress()
+        run.controller.abort()
+        activeRuns.delete(taskId)
       }
 
       set((state) => {
         const target = state.tasks.find((t) => t.id === taskId)
         if (target) revokeTaskUrls(target, true)
         const nextTasks = state.tasks.filter((t) => t.id !== taskId)
+        if (nextTasks.length === 0) {
+          clearAutoDebounce()
+        }
         return {
           tasks: nextTasks,
           optionsDirty: nextTasks.length === 0 ? false : state.optionsDirty,
@@ -374,11 +414,12 @@ export const useTaskStore = create<TaskStoreState>((set, get) => {
     },
 
     clearTasks: () => {
-      clearAutoTimer()
-      for (const controller of activeControllers.values()) {
-        controller.abort()
+      clearAutoDebounce()
+      for (const run of activeRuns.values()) {
+        run.cancelProgress()
+        run.controller.abort()
       }
-      activeControllers.clear()
+      activeRuns.clear()
 
       const { tasks } = get()
       for (const task of tasks) {

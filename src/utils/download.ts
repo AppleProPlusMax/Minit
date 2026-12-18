@@ -9,8 +9,8 @@ export function triggerBlobDownload(blob: Blob, filename: string) {
   document.body.appendChild(link)
   link.click()
   document.body.removeChild(link)
-  // 延迟释放以确保浏览器开始下载
-  window.setTimeout(() => URL.revokeObjectURL(url), 1500)
+  // 留足 60 秒释放，避免开启“下载前询问保存位置”弹窗或慢速磁盘时提前失效导致下载失败
+  window.setTimeout(() => URL.revokeObjectURL(url), 60_000)
 }
 
 export function downloadSingleTask(task: ImageTask, addSuffix = false) {
@@ -29,22 +29,29 @@ export async function downloadTasksAsZip(
   // 按需懒加载 JSZip，显著缩小首屏主包体积
   const { default: JSZip } = await import('jszip')
   const zip = new JSZip()
-  const usedNames = new Map<string, number>()
+  const usedNames = new Set<string>()
 
   for (const task of doneTasks) {
     if (!task.result) continue
-    let filename = buildOutputFilename(task.name, task.result.outputFormat, addSuffix)
-    const lowerKey = filename.toLowerCase()
-    const count = usedNames.get(lowerKey) ?? 0
-    if (count > 0) {
-      const dotIdx = filename.lastIndexOf('.')
-      const base = dotIdx > 0 ? filename.slice(0, dotIdx) : filename
-      const ext = dotIdx > 0 ? filename.slice(dotIdx) : ''
-      filename = `${base} (${count + 1})${ext}`
-    }
-    usedNames.set(lowerKey, count + 1)
+    const initialName = buildOutputFilename(
+      task.name,
+      task.result.outputFormat,
+      addSuffix
+    )
+    const dotIdx = initialName.lastIndexOf('.')
+    const base = dotIdx > 0 ? initialName.slice(0, dotIdx) : initialName
+    const ext = dotIdx > 0 ? initialName.slice(dotIdx) : ''
 
-    zip.file(filename, task.result.blob)
+    let candidate = initialName
+    let suffixNum = 2
+    // 严格判重直到未占用，杜绝存在 photo (2).png 时发生静默覆盖丢图
+    while (usedNames.has(candidate.toLowerCase())) {
+      candidate = `${base} (${suffixNum})${ext}`
+      suffixNum += 1
+    }
+    usedNames.add(candidate.toLowerCase())
+
+    zip.file(candidate, task.result.blob)
   }
 
   const zipBlob = await zip.generateAsync({

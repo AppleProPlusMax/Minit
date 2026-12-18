@@ -12,6 +12,41 @@ export const MAX_IMAGE_DIMENSION = 16384
 export const MAX_DIRECTORY_DEPTH = 12
 export const MAX_BATCH_SCAN_FILES = 500
 
+function readFourCC(bytes: Uint8Array, offset: number): string {
+  return String.fromCharCode(
+    bytes[offset],
+    bytes[offset + 1],
+    bytes[offset + 2],
+    bytes[offset + 3]
+  )
+}
+
+/**
+ * 精准校验 ISOBMFF ftyp 盒中是否明确声明了 avif / avis brand，
+ * 防止把通用 HEIF 容器 (mif1/heic) 误判为 AVIF 导致解码崩溃。
+ */
+function isAvifFtyp(bytes: Uint8Array): boolean {
+  if (bytes.length < 12) return false
+  if (readFourCC(bytes, 4) !== 'ftyp') return false
+
+  const boxSize =
+    ((bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3]) >>> 0
+  const majorBrand = readFourCC(bytes, 8)
+  if (majorBrand === 'avif' || majorBrand === 'avis') {
+    return true
+  }
+
+  // 遍历 ftyp 盒内的 compatible brands（从偏移 16 开始每 4 字节一个 brand）
+  const limit = Math.min(bytes.length, boxSize >= 16 ? boxSize : 64, 512)
+  for (let pos = 16; pos + 4 <= limit; pos += 4) {
+    const compat = readFourCC(bytes, pos)
+    if (compat === 'avif' || compat === 'avis') {
+      return true
+    }
+  }
+  return false
+}
+
 /**
  * 通过文件头魔数（Magic Bytes）识别真实图片格式，防止伪造扩展名绕过校验。
  * 返回 null 表示并非支持的合法图片二进制头。
@@ -55,27 +90,25 @@ export function sniffImageFormatFromBytes(buffer: ArrayBuffer): ImageFormat | nu
     return 'webp'
   }
 
-  // AVIF / HEIF ISOBMFF: ....ftyp(avif|avis|mif1|msf1)
-  if (
-    bytes.length >= 12 &&
-    bytes[4] === 0x66 && // f
-    bytes[5] === 0x74 && // t
-    bytes[6] === 0x79 && // y
-    bytes[7] === 0x70 // p
-  ) {
-    const brand = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11])
-    if (brand === 'avif' || brand === 'avis' || brand === 'mif1' || brand === 'msf1') {
-      return 'avif'
-    }
+  // AVIF: 严格匹配 ftyp 内的 avif/avis brand（排除 HEIC/HEIF）
+  if (isAvifFtyp(bytes)) {
+    return 'avif'
   }
 
-  // SVG: 纯文本前缀中含 <svg（先排除明显包含 NUL 字节的二进制文件）
-  const probeLen = Math.min(bytes.length, 1024)
+  // SVG: 支持 UTF-8 BOM 以及带有较长注释头/DOCTYPE 的 Illustrator/Figma 导出文件（探测前 16KB）
+  const probeLen = Math.min(bytes.length, 16 * 1024)
   for (let i = 0; i < probeLen; i++) {
     if (bytes[i] === 0x00) return null
   }
+  const startOffset =
+    bytes.length >= 3 &&
+    bytes[0] === 0xef &&
+    bytes[1] === 0xbb &&
+    bytes[2] === 0xbf
+      ? 3
+      : 0
   const headText = new TextDecoder('utf-8', { fatal: false }).decode(
-    bytes.subarray(0, probeLen)
+    bytes.subarray(startOffset, probeLen)
   )
   if (/<svg[\s>]/i.test(headText)) {
     return 'svg'

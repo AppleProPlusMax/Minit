@@ -1,4 +1,8 @@
 import { detectImageFormat } from '../utils/format'
+import {
+  MAX_LOCAL_FILE_SIZE_BYTES,
+  MAX_SVG_FILE_SIZE_BYTES,
+} from '../utils/security'
 import type { WorkerRequest, WorkerResponse } from '../workers/image.worker'
 import type {
   CompressionEngine,
@@ -8,6 +12,7 @@ import type {
 } from './types'
 
 interface QueuedJob {
+  runId: number
   taskId: string
   file: File
   options: CompressionOptions
@@ -34,6 +39,7 @@ export class LocalWorkerEngine implements CompressionEngine {
   private readonly maxConcurrency: number
   private readonly slots: WorkerSlot[] = []
   private readonly queue: QueuedJob[] = []
+  private nextRunId = 0
 
   constructor(maxConcurrency?: number) {
     const cores = typeof navigator !== 'undefined' ? navigator.hardwareConcurrency || 4 : 4
@@ -56,7 +62,9 @@ export class LocalWorkerEngine implements CompressionEngine {
     }
 
     return new Promise<CompressionResult>((resolve, reject) => {
+      this.nextRunId += 1
       const job: QueuedJob = {
+        runId: this.nextRunId,
         taskId,
         file,
         options,
@@ -96,7 +104,8 @@ export class LocalWorkerEngine implements CompressionEngine {
     worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
       const data = event.data
       const job = slot.activeJob
-      if (!job || job.taskId !== data.taskId) return
+      // 同时校验 runId 与 taskId，彻底杜绝同一任务连续重压时的旧消息串台
+      if (!job || job.runId !== data.runId || job.taskId !== data.taskId) return
 
       if (data.type === 'progress') {
         job.onProgress(data.progress, data.stage)
@@ -186,6 +195,17 @@ export class LocalWorkerEngine implements CompressionEngine {
         throw new Error('不支持的文件格式，请上传 JPG / PNG / WebP / AVIF / SVG 图片')
       }
 
+      // 在读取 ArrayBuffer 进内存之前前置校验体积上限，彻底防止拖入数百 MB 巨型文件导致标签页 OOM
+      if (job.file.size === 0) {
+        throw new Error('文件为空（0 B），无法压缩')
+      }
+      if (sourceFormat === 'svg' && job.file.size > MAX_SVG_FILE_SIZE_BYTES) {
+        throw new Error('SVG 文件超过 5 MB 本地安全上限，请先精简后再试')
+      }
+      if (job.file.size > MAX_LOCAL_FILE_SIZE_BYTES) {
+        throw new Error('单文件超过 50 MB 本地处理上限，请拆分或等待 Phase 2 云端队列')
+      }
+
       job.onProgress(5, '读取本地文件...')
       const fileBuffer = await job.file.arrayBuffer()
 
@@ -194,6 +214,7 @@ export class LocalWorkerEngine implements CompressionEngine {
       }
 
       const payload: WorkerRequest = {
+        runId: job.runId,
         taskId: job.taskId,
         fileBuffer,
         fileName: job.file.name,

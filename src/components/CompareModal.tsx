@@ -269,10 +269,16 @@ function CompareModalContent({ compareTaskId }: { compareTaskId: string }) {
     if (qualityDebounceRef.current !== null) {
       window.clearTimeout(qualityDebounceRef.current)
     }
+    const targetTaskId = task.id
     qualityDebounceRef.current = window.setTimeout(() => {
       qualityDebounceRef.current = null
-      recompressTask(task.id, {
-        ...task.appliedOptions,
+      // 从 store 读取最新 task.appliedOptions，避免 300ms 防抖闭包使用过期配置
+      const latestTask = useTaskStore
+        .getState()
+        .tasks.find((t) => t.id === targetTaskId)
+      if (!latestTask) return
+      recompressTask(targetTaskId, {
+        ...latestTask.appliedOptions,
         preset: 'custom',
         quality: nextQuality,
       })
@@ -403,19 +409,19 @@ function CompareModalContent({ compareTaskId }: { compareTaskId: string }) {
           </div>
         </div>
 
-        {/* 对比画布区 */}
+        {/* 对比画布区：使用 flex + 子元素 m-auto，小图完美居中、100%/200% 大图不发生左/顶部负坐标截断 */}
         <div
           className="checkerboard no-native-drag relative flex-1 overflow-auto p-4 sm:p-6"
           onDragStart={(e) => e.preventDefault()}
         >
-          <div className="flex min-h-[300px] items-center justify-center sm:min-h-[420px]">
+          <div className="flex min-h-[300px] min-w-full sm:min-h-[420px]">
             <div
               ref={stageRef}
               onPointerDown={handlePointerDown}
               onMouseDown={(e) => e.preventDefault()}
               onDragStart={(e) => e.preventDefault()}
               style={zoomedStyle}
-              className={`no-native-drag relative touch-none overflow-hidden rounded-xl shadow-lg ring-1 ring-slate-900/10 cursor-ew-resize dark:ring-white/10 ${
+              className={`no-native-drag relative m-auto touch-none overflow-hidden rounded-xl shadow-lg ring-1 ring-slate-900/10 cursor-ew-resize dark:ring-white/10 ${
                 zoom === 'fit' ? 'inline-block max-w-full' : 'shrink-0'
               }`}
             >

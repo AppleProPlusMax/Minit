@@ -13,6 +13,7 @@ import {
 } from '../utils/security'
 
 export interface WorkerRequest {
+  runId: number
   taskId: string
   fileBuffer: ArrayBuffer
   fileName: string
@@ -24,12 +25,14 @@ export interface WorkerRequest {
 export type WorkerResponse =
   | {
       type: 'progress'
+      runId: number
       taskId: string
       progress: number
       stage: string
     }
   | {
       type: 'done'
+      runId: number
       taskId: string
       buffer: ArrayBuffer
       thumbnailBuffer?: ArrayBuffer
@@ -49,6 +52,7 @@ export type WorkerResponse =
     }
   | {
       type: 'error'
+      runId: number
       taskId: string
       error: string
     }
@@ -70,12 +74,26 @@ const DANGEROUS_SVG_ELEMENTS = new Set([
   'base',
   'meta',
   'link',
+  'handler',
 ])
 
-const URL_ATTRS = new Set(['href', 'xlink:href', 'src', 'action', 'formaction'])
+const ANIMATION_SVG_ELEMENTS = new Set([
+  'animate',
+  'set',
+  'animatemotion',
+  'animatetransform',
+  'animatecolor',
+])
 
-function reportProgress(taskId: string, progress: number, stage: string) {
-  workerCtx.postMessage({ type: 'progress', taskId, progress, stage })
+const URL_LOCAL_ATTRS = new Set(['href', 'src', 'action', 'formaction'])
+
+function reportProgress(
+  runId: number,
+  taskId: string,
+  progress: number,
+  stage: string
+) {
+  workerCtx.postMessage({ type: 'progress', runId, taskId, progress, stage })
 }
 
 function assertSafeDimensions(width: number, height: number) {
@@ -401,17 +419,29 @@ function isUnsafeSvgUrl(rawValue: string): boolean {
   return true
 }
 
+function isUnsafeCssText(cssText: string): boolean {
+  // 拦截 @import、javascript/vbscript、expression、绑定行为以及任何非 #id 本地锚点的 url(...)
+  return /(@import\b|javascript\s*:|vbscript\s*:|expression\s*\(|-moz-binding\s*:|behavior\s*:|url\s*\(\s*['"]?\s*(?!#))/i.test(
+    cssText
+  )
+}
+
+function getLocalName(name: string): string {
+  const colonIdx = name.lastIndexOf(':')
+  return (colonIdx >= 0 ? name.slice(colonIdx + 1) : name).toLowerCase()
+}
+
 async function processSvg(
   req: WorkerRequest,
   startTime: number
 ): Promise<void> {
-  const { taskId, fileBuffer, options } = req
+  const { runId, taskId, fileBuffer, options } = req
 
   if (fileBuffer.byteLength > MAX_SVG_FILE_SIZE_BYTES) {
     throw new Error('SVG 文件超过 5 MB 本地安全上限，请先精简后再试')
   }
 
-  reportProgress(taskId, 30, '解析并安全清洗 SVG...')
+  reportProgress(runId, taskId, 30, '解析并安全清洗 SVG...')
 
   const decoder = new TextDecoder('utf-8')
   const rawSvg = decoder.decode(fileBuffer)
@@ -432,7 +462,7 @@ async function processSvg(
     height = Math.round(parseFloat(hMatch?.[1] ?? '0') || 0)
   }
 
-  reportProgress(taskId, 60, 'SVGO 精简矢量路径与脚本清理...')
+  reportProgress(runId, taskId, 60, 'SVGO 精简矢量路径与脚本清理...')
   const { optimize } = await import('svgo/browser')
   const floatPrecision = options.quality >= 85 ? 3 : options.quality >= 65 ? 2 : 1
 
@@ -444,14 +474,14 @@ async function processSvg(
       multipass: true,
       floatPrecision,
       plugins: [
-        'preset-default',
-        'removeScripts',
+        // 必须放在 preset-default 与 removeScripts 之前，确保准确记录 sanitizedDangerous，
+        // 绝不因 removeScripts 先删节点导致误判“未清洗”而回退带毒原文件！
         {
           name: 'minitSanitizeSvg',
           fn: () => ({
             element: {
               enter(node, parentNode) {
-                const tagLower = node.name.toLowerCase()
+                const tagLower = getLocalName(node.name)
                 if (DANGEROUS_SVG_ELEMENTS.has(tagLower)) {
                   sanitizedDangerous = true
                   parentNode.children = parentNode.children.filter(
@@ -460,27 +490,63 @@ async function processSvg(
                   return
                 }
 
-                for (const [attrName, attrValue] of Object.entries(node.attributes)) {
-                  const attrLower = attrName.toLowerCase()
-                  // 剥离所有 on* 事件处理器（如 onload / onerror / onclick）
-                  if (attrLower.startsWith('on')) {
-                    sanitizedDangerous = true
-                    delete node.attributes[attrName]
-                    continue
-                  }
-                  // 清洗危险协议与外部追踪链接
-                  if (URL_ATTRS.has(attrLower) && isUnsafeSvgUrl(attrValue)) {
-                    sanitizedDangerous = true
-                    delete node.attributes[attrName]
-                    continue
-                  }
-                  // 拦截 style 属性里的 javascript: / expression( / 外部 url(...)
-                  if (
-                    attrLower === 'style' &&
-                    /(javascript:|expression\s*\(|url\s*\(\s*['"]?\s*(?:https?:|\/\/))/i.test(
-                      attrValue
+                // 拦截 <style> 中的 @import、javascript:、expression() 与外部追踪 URL
+                if (tagLower === 'style') {
+                  const cssText = node.children
+                    .map((child) =>
+                      child.type === 'text' || child.type === 'cdata'
+                        ? child.value
+                        : ''
                     )
+                    .join('')
+                  if (isUnsafeCssText(cssText)) {
+                    sanitizedDangerous = true
+                    parentNode.children = parentNode.children.filter(
+                      (child) => child !== node
+                    )
+                    return
+                  }
+                }
+
+                // 拦截 <animate> / <set> 等动画节点向 href / on* 注入脚本或外链
+                if (ANIMATION_SVG_ELEMENTS.has(tagLower)) {
+                  const targetAttr = getLocalName(node.attributes.attributeName || '')
+                  const animValues = [
+                    node.attributes.to,
+                    node.attributes.from,
+                    node.attributes.values,
+                  ]
+                    .filter(Boolean)
+                    .join(' ')
+                  if (
+                    targetAttr.startsWith('on') ||
+                    URL_LOCAL_ATTRS.has(targetAttr) ||
+                    /(javascript:|vbscript:|data:text\/html|https?:|\/\/)/i.test(animValues)
                   ) {
+                    sanitizedDangerous = true
+                    parentNode.children = parentNode.children.filter(
+                      (child) => child !== node
+                    )
+                    return
+                  }
+                }
+
+                for (const [attrName, attrValue] of Object.entries(node.attributes)) {
+                  const attrLocal = getLocalName(attrName)
+                  // 剥离所有 on* 事件处理器（含命名空间变体）
+                  if (attrLocal.startsWith('on')) {
+                    sanitizedDangerous = true
+                    delete node.attributes[attrName]
+                    continue
+                  }
+                  // 清洗任何命名空间下的 href / xlink:href / ns0:href / src / action
+                  if (URL_LOCAL_ATTRS.has(attrLocal) && isUnsafeSvgUrl(attrValue)) {
+                    sanitizedDangerous = true
+                    delete node.attributes[attrName]
+                    continue
+                  }
+                  // 拦截行内 style 中的危险 CSS 规则
+                  if (attrLocal === 'style' && isUnsafeCssText(attrValue)) {
                     sanitizedDangerous = true
                     delete node.attributes[attrName]
                   }
@@ -489,6 +555,8 @@ async function processSvg(
             },
           }),
         },
+        'preset-default',
+        'removeScripts',
       ],
     })
     optimizedData = result.data
@@ -514,12 +582,13 @@ async function processSvg(
     keptOriginal = true
   }
 
-  reportProgress(taskId, 100, '完成')
+  reportProgress(runId, taskId, 100, '完成')
   const meta = FORMAT_META.svg
 
   workerCtx.postMessage(
     {
       type: 'done',
+      runId,
       taskId,
       buffer: finalBuffer,
       outputFormat: 'svg',
@@ -541,7 +610,7 @@ async function processSvg(
 
 async function handleTask(req: WorkerRequest) {
   const startTime = performance.now()
-  const { taskId, fileBuffer, mimeType, options } = req
+  const { runId, taskId, fileBuffer, mimeType, options } = req
 
   try {
     if (fileBuffer.byteLength === 0) {
@@ -568,7 +637,7 @@ async function handleTask(req: WorkerRequest) {
     const targetFormat: Exclude<ImageFormat, 'svg'> =
       options.outputFormat === 'original' ? realFormat : options.outputFormat
 
-    reportProgress(taskId, 20, '解码与单画布预处理...')
+    reportProgress(runId, taskId, 20, '解码与单画布预处理...')
     const prepared = await decodeAndPrepareImage(
       fileBuffer,
       realFormat,
@@ -577,7 +646,7 @@ async function handleTask(req: WorkerRequest) {
       options
     )
 
-    reportProgress(taskId, 55, `WASM ${FORMAT_META[targetFormat].label} 编码中...`)
+    reportProgress(runId, taskId, 55, `WASM ${FORMAT_META[targetFormat].label} 编码中...`)
     let encodedBuffer = await encodeImageData(
       prepared.imageData,
       targetFormat,
@@ -592,7 +661,7 @@ async function handleTask(req: WorkerRequest) {
       }
     }
 
-    reportProgress(taskId, 92, '校验压缩结果...')
+    reportProgress(runId, taskId, 92, '校验压缩结果...')
     const formatChanged = targetFormat !== realFormat
     let keptOriginal = false
     let finalBuffer = encodedBuffer
@@ -613,11 +682,12 @@ async function handleTask(req: WorkerRequest) {
       transferList.push(prepared.thumbnail.buffer)
     }
 
-    reportProgress(taskId, 100, '完成')
+    reportProgress(runId, taskId, 100, '完成')
 
     workerCtx.postMessage(
       {
         type: 'done',
+        runId,
         taskId,
         buffer: finalBuffer,
         thumbnailBuffer: prepared.thumbnail?.buffer,
@@ -641,6 +711,7 @@ async function handleTask(req: WorkerRequest) {
       err instanceof Error ? err.message : '图片压缩过程中发生未知错误'
     workerCtx.postMessage({
       type: 'error',
+      runId,
       taskId,
       error: message,
     })
